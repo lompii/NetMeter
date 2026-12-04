@@ -1,0 +1,69 @@
+//! Темы оформления: новогодняя, зимняя, весенняя, летняя, осенняя, классическая.
+//! При первом запуске тема выбирается по дате, дальше — та, что выбрана.
+
+use crate::util::Date;
+
+pub struct Theme {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub bg: u32,
+    pub card: u32,
+    pub line: u32,
+    pub title: u32,
+    pub btn: u32,
+    pub sym: &'static str,
+    pub sym_col: u32,
+    pub up: u32,
+    /// номер иконки в ресурсах exe
+    pub icon: u16,
+    /// меню: фон, текст, подсветка пункта, линии, акцент (галочки)
+    pub m_bg: u32,
+    pub m_fg: u32,
+    pub m_hover: u32,
+    pub m_line: u32,
+    pub m_acc: u32,
+}
+
+impl Theme {
+    pub fn festive(&self) -> bool {
+        self.key != "classic"
+    }
+}
+
+pub const THEMES: [Theme; 6] = [
+    Theme { key: "ny", label: "Новогодняя ❄", bg: 0x0b1426, card: 0x13213a, line: 0x22375c, title: 0x90caf9,
+            btn: 0x1b2d4d, sym: "❄", sym_col: 0xb3e5fc, up: 0xff8a80, icon: 101,
+            m_bg: 0x101d33, m_fg: 0xf2f6ff, m_hover: 0xb71c1c, m_line: 0x24406b, m_acc: 0xffd54f },
+    Theme { key: "winter", label: "Зимняя", bg: 0x0d1726, card: 0x152338, line: 0x243a5a, title: 0xb3e5fc,
+            btn: 0x1c3050, sym: "❄", sym_col: 0xe1f5fe, up: 0x81d4fa, icon: 102,
+            m_bg: 0x122033, m_fg: 0xeef6ff, m_hover: 0x1e5a8c, m_line: 0x2a4468, m_acc: 0x81d4fa },
+    Theme { key: "spring", label: "Весенняя", bg: 0x10201a, card: 0x172d24, line: 0x284a3a, title: 0xf8bbd0,
+            btn: 0x1f3d30, sym: "✿", sym_col: 0xf8bbd0, up: 0xf48fb1, icon: 103,
+            m_bg: 0x142a20, m_fg: 0xf1f8e9, m_hover: 0xad1457, m_line: 0x2e5442, m_acc: 0xf48fb1 },
+    Theme { key: "summer", label: "Летняя", bg: 0x0c1c2b, card: 0x12293f, line: 0x1f4466, title: 0xffe082,
+            btn: 0x18385a, sym: "☀", sym_col: 0xffd54f, up: 0xffab91, icon: 104,
+            m_bg: 0x10253a, m_fg: 0xfffde7, m_hover: 0xef6c00, m_line: 0x25507a, m_acc: 0xffd54f },
+    Theme { key: "autumn", label: "Осенняя", bg: 0x1c130d, card: 0x2a1c12, line: 0x4a321f, title: 0xffcc80,
+            btn: 0x3a2617, sym: "☂", sym_col: 0xffb74d, up: 0xffb74d, icon: 105,
+            m_bg: 0x24180f, m_fg: 0xfff3e0, m_hover: 0xbf360c, m_line: 0x553821, m_acc: 0xffb74d },
+    Theme { key: "classic", label: "Классическая", bg: 0x161616, card: 0x212121, line: 0x2f2f2f, title: 0x9a9a9a,
+            btn: 0x2a2a2a, sym: "", sym_col: 0xbdbdbd, up: 0xffb74d, icon: 106,
+            m_bg: 0x202020, m_fg: 0xf2f2f2, m_hover: 0x3a3a3a, m_line: 0x333333, m_acc: 0x4fc3f7 },
+];
+
+pub fn get(key: &str) -> &'static Theme {
+    THEMES.iter().find(|t| t.key == key).unwrap_or(&THEMES[5])
+}
+
+/// Новогодняя — с 20 декабря по 14 января, иначе — время года.
+pub fn by_date(d: Date) -> &'static str {
+    if (d.m == 12 && d.d >= 20) || (d.m == 1 && d.d <= 14) {
+        return "ny";
+    }
+    match d.m {
+        12 | 1 | 2 => "winter",
+        3..=5 => "spring",
+        6..=8 => "summer",
+        _ => "autumn",
+    }
+}

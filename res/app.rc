@@ -1,0 +1,30 @@
+1 24 "app.manifest"
+1 ICON "netmeter.ico"
+101 ICON "ny.ico"
+102 ICON "winter.ico"
+103 ICON "spring.ico"
+104 ICON "summer.ico"
+105 ICON "autumn.ico"
+106 ICON "classic.ico"
+1 VERSIONINFO
+FILEVERSION 1,3,0,0
+PRODUCTVERSION 1,3,0,0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "041904B0"
+    BEGIN
+      VALUE "CompanyName", "lompii"
+      VALUE "FileDescription", "NetMeter - скорость сети, пинг и трафик"
+      VALUE "FileVersion", "1.3.0"
+      VALUE "InternalName", "NetMeter"
+      VALUE "OriginalFilename", "NetMeter.exe"
+      VALUE "ProductName", "NetMeter"
+      VALUE "ProductVersion", "1.3.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x419, 1200
+  END
+END

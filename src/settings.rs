@@ -1,0 +1,333 @@
+//! Окно «Настройки»: всё в одном месте, по вкладкам, простыми переключателями.
+
+use serde_json::{json, Value};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::ping::{region_name, STAT_REGIONS};
+use crate::theme::{self, THEMES};
+use crate::ui;
+use crate::util::*;
+use crate::{game, overlay, with_app};
+
+/// Снимок настроек на один кадр окна.
+struct Snap {
+    widget_ping: bool,
+    month: bool,
+    bits: bool,
+    hide_fs: bool,
+    target: String,
+    target_label: String,
+    customs: Vec<(String, String)>,
+    pops_ok: Vec<&'static str>,
+    auto: bool,
+    auto_note: String,
+    ov: bool,
+    ov_fps: bool,
+    ov_pos: String,
+    ov_scale: f64,
+    ov_keys: String,
+    ov_rtss: bool,
+    theme: &'static str,
+    shortcut: bool,
+    autostart: bool,
+    admin_cfg: bool,
+    limit: f64,
+}
+
+fn snap() -> Option<Snap> {
+    with_app(|a| {
+        let p = a.ping.lock().unwrap();
+        let target = p.target.clone();
+        let pops_ok = STAT_REGIONS.iter().copied()
+            .filter(|c| !p.pops.is_object() || p.pops.get(*c).is_some()).collect();
+        drop(p);
+        let customs = a.cfg.custom_targets();
+        let target_label = a.auto_label().map(|l| format!("авто · {l}"))
+            .or_else(|| region_name(&target).map(|n| format!("CS2 · {n}")))
+            .or_else(|| customs.iter().find(|(_, ad)| *ad == target).map(|(n, ad)| format!("{n} ({ad})")))
+            .unwrap_or_else(|| target.clone());
+        Snap {
+            widget_ping: a.cfg.b("widget_ping"),
+            month: a.cfg.s("sum_mode") == "month",
+            bits: a.cfg.b("bits"),
+            hide_fs: a.cfg.b("hide_fullscreen"),
+            target: a.cfg.s("target"),
+            target_label,
+            customs,
+            pops_ok,
+            auto: a.auto_on(),
+            auto_note: a.auto.note.clone(),
+            ov: a.cfg.b("overlay"),
+            ov_fps: a.cfg.b("overlay_fps"),
+            ov_pos: { let p = a.cfg.s("ov_pos"); if p.is_empty() { "tl".into() } else { p } },
+            ov_scale: a.cfg.f("ov_scale").unwrap_or(1.0),
+            ov_keys: overlay::keys_name(&a.ov_keys()),
+            ov_rtss: a.cfg.b("overlay_rtss"),
+            theme: a.theme.key,
+            shortcut: a.cfg.v.get("desktop_shortcut").and_then(|v| v.as_bool()).unwrap_or(true),
+            autostart: autostart_get(),
+            admin_cfg: a.cfg.b("admin"),
+            limit: a.cfg.f("month_limit_gb").unwrap_or(0.0),
+        }
+    })
+}
+
+fn set(key: &str, v: Value) {
+    with_app(|a| {
+        a.cfg.set(key, v);
+        a.render();
+    });
+}
+
+fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
+    if is_admin() {
+        return;
+    }
+    let r = ui::msg(hwnd, &format!("{why}\n\nПерезапустить NetMeter от имени администратора сейчас?"),
+                    MB_YESNO | MB_ICONQUESTION);
+    if r == IDYES {
+        set("admin", json!(true));
+        if relaunch_as_admin() {
+            if let Some(h) = with_app(|a| a.hwnd) {
+                unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+            }
+        }
+    }
+}
+
+const TABS: [&str; 5] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Система"];
+const POS: [(&str, &str); 5] = [("tl", "↖ Слева сверху"), ("tc", "↑ Сверху"), ("tr", "↗ Справа сверху"),
+                                ("bl", "↙ Слева снизу"), ("br", "↘ Справа снизу")];
+const SCALES: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+
+pub fn open(tab: usize) {
+    let mut tab = tab.min(TABS.len() - 1);
+    ui::open("NetMeter — настройки", 500.0, 1000, Box::new(move |u| {
+        let Some(s) = snap() else { u.skip(); return true };
+        if let Some(t) = u.tabs(&TABS, tab) {
+            tab = t;
+        }
+        let mut keep = true;
+        match tab {
+            // ---------------- Виджет ----------------
+            0 => {
+                u.section("Что показывать на панели задач");
+                u.text("Скорость загрузки ↓ и отдачи ↑ видна всегда.", ui::DIM);
+                u.gap(6.0);
+                let mut v = s.widget_ping;
+                if u.check("Пинг (●) — до сервера, выбранного во вкладке «Пинг»", &mut v) {
+                    set("widget_ping", json!(v));
+                }
+                u.gap(8.0);
+                u.text("Трафик Σ:", ui::FG);
+                u.gap(4.0);
+                if let Some(i) = u.choice(&["за сегодня", "за месяц"], Some(s.month as usize)) {
+                    set("sum_mode", json!(if i == 1 { "month" } else { "day" }));
+                }
+                u.gap(10.0);
+                u.text("Скорость показывать в:", ui::FG);
+                u.gap(4.0);
+                if let Some(i) = u.choice(&["МБ/с (мегабайты)", "Мбит/с (как у провайдера)"], Some(s.bits as usize)) {
+                    set("bits", json!(i == 1));
+                }
+                u.gap(10.0);
+                let mut v = s.hide_fs;
+                if u.check("Прятать виджет, когда игра на весь экран", &mut v) {
+                    set("hide_fullscreen", json!(v));
+                }
+                u.gap(8.0);
+                u.text("Виджет можно двигать мышкой вдоль панели задач.", ui::DIM);
+                u.gap(6.0);
+                if u.button("Вернуть виджет на место", false) {
+                    with_app(|a| {
+                        a.cfg.set("offset_right", Value::Null);
+                        a.place();
+                    });
+                }
+            }
+            // ---------------- Пинг ----------------
+            1 => {
+                u.section("Пинг до");
+                u.text(&format!("Сейчас: {}", s.target_label), ui::FG);
+                u.gap(8.0);
+                let mut v = s.auto;
+                if u.check("Автоматически — до сервера игры, когда начинается катка", &mut v) {
+                    set("auto_game_ping", json!(v));
+                    if v {
+                        ask_admin(u.hwnd, "Чтобы находить сервер игры, нужны права администратора \
+                                          (Windows иначе не даёт смотреть сетевой трафик игры).");
+                    } else {
+                        with_app(|a| a.auto_restore(""));
+                    }
+                }
+                if s.auto && !s.auto_note.is_empty() {
+                    u.text(&s.auto_note, ui::DIM);
+                }
+                u.gap(10.0);
+                u.text("Серверы CS2 (когда не в игре):", ui::FG);
+                u.gap(4.0);
+                let names: Vec<String> = s.pops_ok.iter().map(|c| region_name(c).unwrap_or(c).to_string()).collect();
+                let refs: Vec<&str> = names.iter().map(|x| x.as_str()).collect();
+                let sel = s.pops_ok.iter().position(|c| *c == s.target);
+                if let Some(i) = u.choice(&refs, sel) {
+                    let code = s.pops_ok[i];
+                    with_app(|a| a.set_target(code));
+                }
+                if !s.customs.is_empty() {
+                    u.gap(10.0);
+                    u.text("Свои адреса:", ui::FG);
+                    u.gap(4.0);
+                    let names: Vec<&str> = s.customs.iter().map(|(n, _)| n.as_str()).collect();
+                    let sel = s.customs.iter().position(|(_, a)| *a == s.target);
+                    if let Some(i) = u.choice(&names, sel) {
+                        let addr = s.customs[i].1.clone();
+                        with_app(|a| a.set_target(&addr));
+                    }
+                }
+                u.gap(12.0);
+                u.row(|u| {
+                    if u.button("Найти сервер GTA 5 RP…", false) {
+                        game::open_find_game();
+                    }
+                    if u.button("Свой адрес…", false) {
+                        game::open_custom_address();
+                    }
+                    if u.button("Подогнать под CS2…", false) {
+                        game::open_calibrate();
+                    }
+                });
+            }
+            // ---------------- Оверлей ----------------
+            2 => {
+                u.section("FPS и пинг поверх игр");
+                let mut v = s.ov;
+                if u.check("Показывать оверлей в играх", &mut v) {
+                    with_app(|a| {
+                        a.cfg.set("overlay", json!(v));
+                        a.overlay_settings_changed(!v);
+                    });
+                }
+                let mut f = s.ov_fps;
+                if u.check("Показывать FPS (нужен запуск от имени администратора)", &mut f) {
+                    with_app(|a| {
+                        a.cfg.set("overlay_fps", json!(f));
+                        a.overlay_settings_changed(true);
+                    });
+                    if f {
+                        ask_admin(u.hwnd, "Счётчику FPS нужны права администратора.");
+                    }
+                }
+                u.gap(8.0);
+                u.text(&format!("Показать / скрыть в игре: {}", s.ov_keys), ui::FG);
+                u.gap(4.0);
+                if u.button("Изменить сочетание…", false) {
+                    with_app(|a| a.record_hotkey());
+                }
+                u.gap(10.0);
+                u.text("Где на экране:", ui::FG);
+                u.gap(4.0);
+                let labels: Vec<&str> = POS.iter().map(|p| p.1).collect();
+                if let Some(i) = u.choice(&labels, POS.iter().position(|p| p.0 == s.ov_pos)) {
+                    with_app(|a| {
+                        a.cfg.set("ov_pos", json!(POS[i].0));
+                        a.overlay_update();
+                    });
+                }
+                u.gap(4.0);
+                if u.button(if s.ov_pos == "custom" { "Своё место ✓ — перетащить ещё раз" } else { "Перетащить мышкой…" }, false) {
+                    with_app(|a| a.ov_move_mode());
+                }
+                u.gap(10.0);
+                u.text("Размер:", ui::FG);
+                u.gap(4.0);
+                let sl: Vec<String> = SCALES.iter().map(|v| format!("{:.0}%", v * 100.0)).collect();
+                let sr: Vec<&str> = sl.iter().map(|x| x.as_str()).collect();
+                if let Some(i) = u.choice(&sr, SCALES.iter().position(|v| (v - s.ov_scale).abs() < 0.01)) {
+                    with_app(|a| {
+                        a.cfg.set("ov_scale", json!(SCALES[i]));
+                        a.overlay_update();
+                    });
+                }
+                u.gap(10.0);
+                let mut r = s.ov_rtss;
+                if u.check("Через RTSS — для игр в «эксклюзивном» полноэкранном режиме", &mut r) {
+                    with_app(|a| {
+                        a.cfg.set("overlay_rtss", json!(r));
+                        a.overlay_settings_changed(true);
+                    });
+                }
+            }
+            // ---------------- Оформление ----------------
+            3 => {
+                u.section("Тема");
+                let labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
+                if let Some(i) = u.choice(&labels, THEMES.iter().position(|t| t.key == s.theme)) {
+                    with_app(|a| a.set_theme(THEMES[i].key));
+                }
+                u.gap(6.0);
+                if u.button("Выбрать по текущей дате", false) {
+                    with_app(|a| a.set_theme(theme::by_date(today())));
+                }
+                u.gap(12.0);
+                let mut v = s.shortcut;
+                if u.check("Ярлык на рабочем столе (иконка меняется вместе с темой)", &mut v) {
+                    with_app(|a| {
+                        a.cfg.set("desktop_shortcut", json!(v));
+                        if v {
+                            a.update_shortcut(true);
+                        } else if let Some(d) = desktop_dir() {
+                            let _ = std::fs::remove_file(d.join("NetMeter.lnk"));
+                        }
+                    });
+                }
+            }
+            // ---------------- Система ----------------
+            _ => {
+                u.section("Запуск");
+                let mut v = s.autostart;
+                if u.check("Запускать вместе с Windows", &mut v) {
+                    autostart_set(v);
+                }
+                let mut ad = s.admin_cfg;
+                if u.check("Запускать от имени администратора", &mut ad) {
+                    set("admin", json!(ad));
+                    if ad {
+                        ask_admin(u.hwnd, "Права администратора нужны для FPS в оверлее и автопинга до сервера игры.");
+                    }
+                }
+                u.text("Нужно для FPS и автопинга. При автозапуске с Windows права не запрашиваются — \
+                        без окна UAC при включении ПК.", ui::DIM);
+                u.gap(12.0);
+                u.section("Лимит трафика в месяц");
+                let mut labels: Vec<String> = LIMITS.iter()
+                    .map(|v| if *v == 0.0 { "Нет".into() } else if *v >= 1000.0 { "1 ТБ".into() } else { format!("{v:.0} ГБ") })
+                    .collect();
+                let custom = s.limit > 0.0 && !LIMITS.iter().any(|v| (v - s.limit).abs() < 0.001);
+                labels.push(if custom { format!("{} ГБ…", s.limit) } else { "Своё…".into() });
+                let lr: Vec<&str> = labels.iter().map(|x| x.as_str()).collect();
+                let sel = if custom { Some(LIMITS.len()) } else { LIMITS.iter().position(|v| (v - s.limit).abs() < 0.001) };
+                match u.choice(&lr, sel) {
+                    Some(i) if i < LIMITS.len() => set("month_limit_gb", json!(LIMITS[i])),
+                    Some(_) => game::open_custom_limit(),
+                    None => {}
+                }
+                u.text("Когда трафик за месяц подходит к лимиту, Σ на виджете становится оранжевым, а потом красным.", ui::DIM);
+                u.gap(12.0);
+                u.section("Данные");
+                u.row(|u| {
+                    if u.button("Открыть папку с настройками", false) {
+                        shell_open(&data_dir().display().to_string());
+                    }
+                });
+            }
+        }
+        u.gap(18.0);
+        u.row(|u| {
+            if u.button("Готово", true) {
+                keep = false;
+            }
+        });
+        keep
+    }));
+}

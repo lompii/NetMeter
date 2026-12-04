@@ -1,0 +1,132 @@
+//! Настройки и статистика — те же файлы и тот же формат, что у Python-версии
+//! (%APPDATA%\NetMeter\config.json, usage.json, sdr_cs2.json), поэтому ничего не теряется.
+
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::{json, Map, Value};
+
+use crate::util::{data_dir, log};
+
+pub fn load_json(p: &PathBuf) -> Value {
+    fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// Запись через временный файл — чтобы не испортить файл при выключении ПК.
+pub fn save_json(p: &PathBuf, v: &Value) {
+    let tmp = p.with_extension("tmp");
+    match serde_json::to_vec_pretty(v) {
+        Ok(b) => {
+            if fs::write(&tmp, b).is_ok() {
+                let _ = fs::rename(&tmp, p);
+            }
+        }
+        Err(e) => log(&format!("save_json: {e}")),
+    }
+}
+
+pub struct Config {
+    pub v: Map<String, Value>,
+    path: PathBuf,
+}
+
+impl Config {
+    pub fn load() -> Self {
+        let path = data_dir().join("config.json");
+        let mut v = match load_json(&path) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let defaults = json!({
+            "target": "sto", "bits": false, "offset_right": null, "hide_fullscreen": true,
+            "sum_mode": "day", "month_limit_gb": 0, "ping_offset": 0, "ping_offsets": {},
+            "custom_targets": [],
+            // при первом запуске — только скорость и трафик; пинг на виджете и оверлей включаются в настройках
+            "widget_ping": false, "overlay": false, "overlay_fps": true
+        });
+        for (k, d) in defaults.as_object().unwrap() {
+            v.entry(k.clone()).or_insert(d.clone());
+        }
+        Config { v, path }
+    }
+    pub fn save(&self) {
+        save_json(&self.path, &Value::Object(self.v.clone()));
+    }
+    pub fn s(&self, k: &str) -> String {
+        self.v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    }
+    pub fn b(&self, k: &str) -> bool {
+        self.v.get(k).and_then(|x| x.as_bool()).unwrap_or(false)
+    }
+    pub fn f(&self, k: &str) -> Option<f64> {
+        self.v.get(k).and_then(|x| x.as_f64())
+    }
+    pub fn set(&mut self, k: &str, val: Value) {
+        self.v.insert(k.to_string(), val);
+        self.save();
+    }
+    /// Поправка к пингу для региона CS2 (подгонка под игру).
+    pub fn offset_for(&self, code: &str, is_region: bool) -> f64 {
+        if !is_region {
+            return 0.0;
+        }
+        if let Some(o) = self.v.get("ping_offsets").and_then(|m| m.get(code)).and_then(|x| x.as_f64()) {
+            return o;
+        }
+        self.f("ping_offset").unwrap_or(0.0)
+    }
+    /// Свои адреса: [(название, адрес)].
+    pub fn custom_targets(&self) -> Vec<(String, String)> {
+        self.v.get("custom_targets").and_then(|x| x.as_array()).map(|a| {
+            a.iter().filter_map(|t| {
+                Some((t.get("name")?.as_str()?.to_string(), t.get("addr")?.as_str()?.to_string()))
+            }).collect()
+        }).unwrap_or_default()
+    }
+}
+
+/// Статистика трафика: {"days": {"2026-12-03": [rx, tx]}, "peaks": {"2026-12-03": [down, up]}}
+pub struct Usage {
+    pub v: Value,
+    path: PathBuf,
+}
+
+impl Usage {
+    pub fn load() -> Self {
+        let path = data_dir().join("usage.json");
+        let mut v = load_json(&path);
+        if !v.is_object() {
+            v = json!({});
+        }
+        for k in ["days", "peaks"] {
+            if !v.get(k).map_or(false, |x| x.is_object()) {
+                v[k] = json!({});
+            }
+        }
+        Usage { v, path }
+    }
+    pub fn save(&self) {
+        save_json(&self.path, &self.v);
+    }
+    pub fn add(&mut self, day: &str, rx: u64, tx: u64, down: f64, up: f64) {
+        let d = &mut self.v["days"][day];
+        let (r0, t0) = (d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0));
+        *d = json!([r0 + rx as f64, t0 + tx as f64]);
+        let p = &mut self.v["peaks"][day];
+        let (pd, pu) = (p.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        p.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0));
+        *p = json!([pd.max(down), pu.max(up)]);
+    }
+    pub fn day_total(&self, day: &str) -> f64 {
+        let d = &self.v["days"][day];
+        d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) + d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0)
+    }
+    pub fn month_total(&self, ym: &str) -> f64 {
+        self.v["days"].as_object().map(|m| {
+            m.iter().filter(|(k, _)| k.starts_with(ym)).map(|(_, d)| {
+                d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) + d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0)
+            }).sum()
+        }).unwrap_or(0.0)
+    }
+}
