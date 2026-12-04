@@ -35,6 +35,46 @@ pub struct UpdState {
 
 pub type Upd = Arc<Mutex<UpdState>>;
 
+/// Описание релиза с GitHub (Markdown) → обычный текст: без #, **, `, списки — с «•».
+pub fn plain(md: &str) -> String {
+    let mut out = Vec::new();
+    for line in md.replace("\r", "").lines() {
+        let mut l = line.trim_end().to_string();
+        let t = l.trim_start();
+        if t.starts_with('#') {
+            l = t.trim_start_matches('#').trim().to_string();
+        } else if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            l = format!("• {}", r.trim());
+        }
+        let l = l.replace("**", "").replace("__", "").replace('`', "");
+        // [текст](ссылка) → текст
+        let mut res = String::new();
+        let mut rest = l.as_str();
+        while let Some(i) = rest.find('[') {
+            match (rest[i..].find("]("), rest[i..].find(')')) {
+                (Some(a), Some(b)) if a < b => {
+                    res.push_str(&rest[..i]);
+                    res.push_str(&rest[i + 1..i + a]);
+                    rest = &rest[i + b + 1..];
+                }
+                _ => break,
+            }
+        }
+        res.push_str(rest);
+        // не больше одной пустой строки подряд
+        if res.is_empty() && out.last().map_or(true, |x: &String| x.is_empty()) {
+            continue;
+        }
+        out.push(res);
+    }
+    out.join("\n").trim().to_string()
+}
+
+/// Короткий номер: "1.5.0" → "1.5".
+pub fn short(v: &str) -> &str {
+    v.strip_suffix(".0").unwrap_or(v)
+}
+
 /// "v1.4.1" → [1, 4, 1]
 fn ver(s: &str) -> Vec<u32> {
     s.trim_start_matches(['v', 'V']).split(|c: char| !c.is_ascii_digit())
@@ -143,7 +183,7 @@ fn check(st: Upd) {
                     .filter_map(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
                     .find(|u| { let l = u.to_lowercase(); l.ends_with(".exe") && l.contains("setup") })
                     .unwrap_or("").to_string();
-                let notes = v.get("body").and_then(|b| b.as_str()).unwrap_or("").chars().take(700).collect();
+                let notes = plain(v.get("body").and_then(|b| b.as_str()).unwrap_or("")).chars().take(900).collect();
                 if !tag.is_empty() && newer(&tag) && !url.is_empty() {
                     log(&format!("обновление: есть {tag}"));
                     g.newer = Some(Release { tag, url, notes });
@@ -163,7 +203,13 @@ fn check(st: Upd) {
 
 /// Скачать установщик и запустить его в режиме обновления. NetMeter закроет сам установщик.
 fn download_and_install(st: Upd) {
-    let Some(rel) = ({
+    let Some(rel) = st.lock().unwrap().newer.clone() else { return };
+    install_release(st, rel);
+}
+
+/// Скачать установщик этого релиза и поставить поверх (обновление или откат).
+fn install_release(st: Upd, rel: Release) {
+    {
         let mut g = st.lock().unwrap();
         if g.downloading {
             return;
@@ -171,8 +217,7 @@ fn download_and_install(st: Upd) {
         g.downloading = true;
         g.progress = 0.0;
         g.error.clear();
-        g.newer.clone()
-    }) else { return };
+    }
     std::thread::spawn(move || {
         let st2 = st.clone();
         let r = http_get(&rel.url, |f| st2.lock().unwrap().progress = f).and_then(|data| {
@@ -219,6 +264,126 @@ struct HostHwnd(isize);
 static HOST: Mutex<HostHwnd> = Mutex::new(HostHwnd(0));
 static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Все релизы с установщиком: (тег, ссылка, дата), новые сверху.
+fn list_releases() -> Result<Vec<Release>, String> {
+    let b = http_get("https://api.github.com/repos/lompii/NetMeter/releases?per_page=30", |_| {})?;
+    let v: Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in v.as_array().into_iter().flatten() {
+        if r.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = r.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let url = r.get("assets").and_then(|a| a.as_array()).into_iter().flatten()
+            .filter_map(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
+            .find(|u| { let l = u.to_lowercase(); l.ends_with(".exe") && l.contains("setup") })
+            .unwrap_or("").to_string();
+        let date = r.get("published_at").and_then(|d| d.as_str()).unwrap_or("").chars().take(10).collect();
+        if !tag.is_empty() && !url.is_empty() {
+            out.push(Release { tag, url, notes: date });
+        }
+    }
+    out.sort_by(|a, b| ver(&b.tag).cmp(&ver(&a.tag)));
+    Ok(out)
+}
+
+/// Окно «Откатить на прошлую версию»: список версий с GitHub, установка любой из них.
+pub fn open_rollback() {
+    let st: Upd = Default::default();
+    let list: Arc<Mutex<Option<Result<Vec<Release>, String>>>> = Arc::new(Mutex::new(None));
+    {
+        let list = list.clone();
+        std::thread::spawn(move || *list.lock().unwrap() = Some(list_releases()));
+    }
+    ui::open("Другая версия NetMeter", 460.0, 300, Box::new(move |u| {
+        let mut keep = true;
+        u.text(&format!("{} {}", crate::i18n::tr("установленная версия"), short(CURRENT)), ui::DIM);
+        u.text("Если новая версия работает хуже — поставь прошлую. Настройки и статистика сохранятся.", ui::DIM);
+        u.gap(10.0);
+        let g = st.lock().unwrap();
+        let downloading = g.downloading;
+        let (progress, err) = (g.progress, g.error.clone());
+        drop(g);
+        if downloading {
+            u.text("Скачиваю…", ui::FG);
+            u.progress(progress);
+            return true;
+        }
+        let mut pick: Option<Release> = None;
+        match &*list.lock().unwrap() {
+            None => u.text("Загружаю список версий…", ui::DIM),
+            Some(Err(e)) => u.text(&format!("Не удалось проверить обновления: {e}"), ui::BAD),
+            Some(Ok(rels)) => {
+                for r in rels {
+                    let cur = ver(&r.tag) == ver(CURRENT);
+                    let right = if cur { crate::i18n::tr("установлена").into_owned() } else { r.notes.clone() };
+                    if u.list_row(&r.tag, &right, if cur { ui::GOOD } else { ui::FG }, cur) && !cur {
+                        pick = Some(r.clone());
+                    }
+                }
+                if rels.is_empty() {
+                    u.text("Версий на GitHub пока нет.", ui::DIM);
+                }
+            }
+        }
+        if !err.is_empty() {
+            u.text(&format!("Не удалось скачать обновление: {err}"), ui::BAD);
+        }
+        if let Some(r) = pick {
+            let older = ver(&r.tag) < ver(CURRENT);
+            if !older || ui::msg(u.hwnd, &format!("{} {}?", crate::i18n::tr("Установить версию"), r.tag),
+                                 windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO
+                                     | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION)
+                == windows_sys::Win32::UI::WindowsAndMessaging::IDYES {
+                // чтобы старая версия сразу не предложила обновиться обратно — новые версии до этой «отложены»
+                if older {
+                    let newest = with_app(|a| a.update_available()).flatten()
+                        .unwrap_or_else(|| format!("v{}", short(CURRENT)));
+                    with_app(|a| a.cfg.set("update_skip", json!(newest)));
+                }
+                install_release(st.clone(), r);
+            }
+        }
+        u.gap(12.0);
+        if u.button("Закрыть", true) {
+            keep = false;
+        }
+        keep
+    }));
+}
+
+/// После обновления — один раз окно «NetMeter обновлён до X» с описанием этой версии с GitHub.
+fn show_whats_new(prev: String) {
+    std::thread::spawn(move || {
+        let tag = format!("v{}", short(CURRENT));
+        let url = format!("https://api.github.com/repos/lompii/NetMeter/releases/tags/{tag}");
+        let notes = http_get(&url, |_| {}).ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v.get("body").and_then(|b| b.as_str()).map(plain))
+            .unwrap_or_default();
+        *WHATS_NEW.lock().unwrap() = Some((prev, notes));
+    });
+}
+
+static WHATS_NEW: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+fn open_whats_new(prev: String, notes: String) {
+    ui::open("Обновление NetMeter", 480.0, 1000, Box::new(move |u| {
+        u.text_f(&format!("{} {}", crate::i18n::tr("NetMeter обновлён до"), short(CURRENT)), ui::GOOD, crate::ui::Font::Bold);
+        if !prev.is_empty() {
+            u.text(&format!("{} {}", crate::i18n::tr("было:"), short(&prev)), ui::DIM);
+        }
+        if !notes.is_empty() {
+            u.gap(8.0);
+            u.text("Что нового", ui::FG);
+            u.gap(2.0);
+            u.text(&notes, ui::DIM);
+        }
+        u.gap(14.0);
+        !u.button("Отлично", true)
+    }));
+}
+
 impl App {
     pub fn updates_on(&self) -> bool {
         self.cfg.v.get("check_updates").and_then(|v| v.as_bool()).unwrap_or(true)
@@ -227,6 +392,19 @@ impl App {
     /// Раз в секунду: через 30 с после запуска и потом раз в 12 часов — проверка; новая версия — окошко.
     pub fn update_tick(&mut self) {
         HOST.lock().unwrap().0 = self.hwnd as isize;
+        // первая секунда после запуска: запоминаем версию, после обновления — «что нового»
+        let last = self.cfg.s("last_run_version");
+        if last != CURRENT {
+            self.cfg.set("last_run_version", json!(CURRENT));
+            self.cfg.v.remove("update_skip");
+            // в 1.4 версия ещё не запоминалась: старые настройки есть — значит, это обновление
+            if !last.is_empty() || self.cfg.v.contains_key("offsets_v2") {
+                show_whats_new(last);
+            }
+        }
+        if let Some((prev, notes)) = WHATS_NEW.lock().unwrap().take() {
+            open_whats_new(prev, notes);
+        }
         let due = {
             let mut n = NEXT.lock().unwrap();
             let now = Instant::now();

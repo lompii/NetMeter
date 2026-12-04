@@ -111,6 +111,8 @@ pub struct FpsMeter {
     data: Arc<Mutex<HashMap<(u32, u64), VecDeque<(Instant, f64, f64)>>>>, // (когда пришло, время кадра в PresentMon, мс между кадрами)
     pub status: Arc<Mutex<String>>,
     last_try: Option<Instant>,
+    /// «1% low» последней найденной цепочки кадров: средний FPS худшего 1% кадров за 10 с
+    pub low: std::cell::Cell<Option<f64>>,
 }
 
 impl FpsMeter {
@@ -132,6 +134,7 @@ impl FpsMeter {
             data: Arc::new(Mutex::new(HashMap::new())),
             status: Arc::new(Mutex::new("выключен".into())),
             last_try: None,
+            low: std::cell::Cell::new(None),
         }
     }
 
@@ -248,13 +251,13 @@ impl FpsMeter {
         let now = Instant::now();
         let mut d = self.data.lock().unwrap();
         d.retain(|_, q| {
-            while q.front().map_or(false, |(t, _, _)| now.duration_since(*t).as_secs_f64() > 3.0) {
+            while q.front().map_or(false, |(t, _, _)| now.duration_since(*t).as_secs_f64() > 10.5) {
                 q.pop_front();
             }
             !q.is_empty()
         });
         // основная цепочка кадров игры — та, где кадров больше всего
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, f64, Option<f64>)> = None;
         for ((p, _), q) in d.iter() {
             if *p != pid {
                 continue;
@@ -275,10 +278,21 @@ impl FpsMeter {
             }
             let span: f64 = vals.iter().sum();
             let f = vals.len() as f64 * 1000.0 / span.max(1.0);
-            if best.map_or(true, |(n, _)| vals.len() > n) {
-                best = Some((vals.len(), f));
+            if best.map_or(true, |(n, _, _)| vals.len() > n) {
+                // 1% low: худший 1% кадров за последние 10 секунд
+                let mut all: Vec<f64> = q.iter().map(|x| x.2).filter(|v| v.is_finite() && *v > 0.0).collect();
+                let low = if all.len() >= 30 {
+                    all.sort_by(|a, b| b.partial_cmp(a).unwrap());
+                    let k = (all.len() / 100).max(1);
+                    let avg = all[..k].iter().sum::<f64>() / k as f64;
+                    Some((1000.0 / avg).min(f))
+                } else {
+                    None
+                };
+                best = Some((vals.len(), f, low));
             }
         }
+        self.low.set(best.and_then(|b| b.2));
         best.map(|b| b.1)
     }
 
@@ -404,6 +418,9 @@ pub struct Overlay {
     pos: (i32, i32),
     size: (i32, i32),
     prepared: bool,
+    /// история для графика в оверлее (4 точки в секунду, ~20 с)
+    pub graph: VecDeque<f64>,
+    pub hw: crate::hw::Hw,
 }
 
 impl Overlay {
@@ -412,6 +429,7 @@ impl Overlay {
             hwnd: std::ptr::null_mut(), visible, moving: None, in_move_mode: false, fps: FpsMeter::new(),
             rtss_on: false, hk_armed: false, hk_spoiled: false, recording: false, rec_hwnd: std::ptr::null_mut(),
             kids: (0, None, Vec::new(), Vec::new()), pos: (0, 0), size: (0, 0), prepared: false,
+            graph: VecDeque::new(), hw: crate::hw::Hw::default(),
         }
     }
 }
@@ -438,6 +456,75 @@ fn refresh_rate() -> Option<u32> {
 
 fn fps_color(f: f64) -> u32 {
     if f >= 100.0 { 0x81c784 } else if f >= 50.0 { 0xfff176 } else { 0xe57373 }
+}
+
+/// График под строкой оверлея: линия по точкам и полупрозрачная заливка под ней.
+/// `po` — премультиплицированные пиксели ARGB, график рисуется поверх (в полосе text_h..text_h+gh).
+fn draw_graph(po: &mut [u32], ww: i32, hh: i32, top: i32, gh: i32, vals: &[f64], ping: bool, sc: f64) {
+    let ok: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if ok.is_empty() {
+        return;
+    }
+    let max = ok.iter().cloned().fold(0.0, f64::max);
+    let min = ok.iter().cloned().fold(f64::MAX, f64::min);
+    // шкала: немного места сверху и снизу, у пинга — от нуля
+    let (lo, hi) = if ping { (0.0, (max * 1.2).max(20.0)) } else { ((min * 0.8).max(0.0), (max * 1.1).max(min + 10.0)) };
+    let m = (4.0 * sc) as i32;
+    let (x0, x1) = (m, ww - m);
+    let (y0, y1) = (top + 2, (top + gh).min(hh - 2));
+    let n = vals.len();
+    let px = |i: usize| x0 as f64 + (x1 - x0) as f64 * i as f64 / (n.max(2) - 1) as f64;
+    let py = |v: f64| y1 as f64 - (y1 - y0) as f64 * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let mut blend = |x: i32, y: i32, col: u32, a: u32| {
+        if x < 0 || y < 0 || x >= ww || y >= hh || a == 0 {
+            return;
+        }
+        let i = (y * ww + x) as usize;
+        let d = po[i];
+        let inv = 255 - a;
+        let ch = |sh: u32| (((col >> sh) & 0xff) * a / 255 + ((d >> sh) & 0xff) * inv / 255).min(255);
+        let da = (d >> 24) & 0xff;
+        po[i] = ((a + da * inv / 255).min(255) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+    };
+    let last = ok.last().copied().unwrap_or(0.0);
+    let col = if ping { ping_color(last) } else { fps_color(last) };
+    let lw = (1.5 * sc).max(1.0);
+    for i in 1..n {
+        let (a, b) = (vals[i - 1], vals[i]);
+        if !a.is_finite() || !b.is_finite() {
+            continue;
+        }
+        let (xa, xb) = (px(i - 1), px(i));
+        let (ya, yb) = (py(a), py(b));
+        let steps = ((xb - xa).abs().max((yb - ya).abs()) * 2.0).ceil().max(1.0) as i32;
+        for s in 0..=steps {
+            let t = s as f64 / steps as f64;
+            let (x, y) = (xa + (xb - xa) * t, ya + (yb - ya) * t);
+            // заливка под линией
+            if s % 2 == 0 {
+                for yy in (y as i32 + 1)..y1 {
+                    blend(x as i32, yy, col, 38);
+                }
+            }
+            let r = lw.ceil() as i32;
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let d = ((dx * dx + dy * dy) as f64).sqrt();
+                    if d <= lw {
+                        blend(x as i32 + dx, y as i32 + dy, col, (255.0 * (1.0 - (d / (lw + 0.5)).powi(2))) as u32);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn temp_color(t: u32) -> u32 {
+    if t < 70 { 0x81c784 } else if t < 82 { 0xfff176 } else { 0xe57373 }
+}
+
+fn load_color(p: f64) -> u32 {
+    if p < 80.0 { 0xe0e0e0 } else if p < 95.0 { 0xfff176 } else { 0xff8a65 }
 }
 
 fn ping_color(ms: f64) -> u32 {
@@ -590,9 +677,18 @@ impl App {
             let dwm = procs.iter().filter(|p| p.2 == "dwm.exe").map(|p| p.0).collect();
             self.ov.kids = (pid, Some(Instant::now()), kids, dwm);
         }
-        let best = self.ov.kids.2.iter().filter_map(|k| self.ov.fps.fps(*k)).fold(None, |a: Option<f64>, v| Some(a.map_or(v, |a| a.max(v))));
-        if best.is_some() {
-            return best;
+        // у нескольких дочерних процессов — берём самый «быстрый» (и его 1% low)
+        let mut best: Option<(f64, Option<f64>)> = None;
+        for k in self.ov.kids.2.clone() {
+            if let Some(v) = self.ov.fps.fps(k) {
+                if best.map_or(true, |(b, _)| v > b) {
+                    best = Some((v, self.ov.fps.low.get()));
+                }
+            }
+        }
+        if let Some((v, low)) = best {
+            self.ov.fps.low.set(low);
+            return Some(v);
         }
         self.ov.kids.3.iter().find_map(|d| self.ov.fps.fps(*d))
     }
@@ -676,6 +772,9 @@ impl App {
                     parts.push(format!("<C=FF8A65>loss {loss:.0}%<C>"));
                 }
             }
+            for (t, _) in self.ov_extra() {
+                parts.push(format!("<C=BDBDBD>{t}<C>").replace('°', "C"));
+            }
             let mut line = parts.join("  ");
             if self.ov_ping_on() && name.is_ascii() && !name.is_empty() {
                 line += &format!(" <C=757575>({name})<C>");
@@ -695,7 +794,47 @@ impl App {
         if self.ov_ping_on() {
             items.push((ping_t, ping_c));
         }
+        items.extend(self.ov_extra());
+        // график: FPS или пинг за последние ~20 секунд
+        let gmode = self.cfg.s("ov_graph");
+        let gval = match gmode.as_str() {
+            "fps" => fps,
+            "ping" => ping_ms,
+            _ => None,
+        };
+        if gmode == "fps" || gmode == "ping" {
+            self.ov.graph.push_back(gval.unwrap_or(f64::NAN));
+            while self.ov.graph.len() > 80 {
+                self.ov.graph.pop_front();
+            }
+        } else {
+            self.ov.graph.clear();
+        }
         self.ov_render(&items);
+    }
+
+    /// Доп. показатели: 1% low, видеокарта, процессор (что включено в настройках).
+    fn ov_extra(&mut self) -> Vec<(String, u32)> {
+        let (want_gpu, want_cpu) = (self.cfg.b("ov_gpu"), self.cfg.b("ov_cpu"));
+        self.ov.hw.update(want_gpu, want_cpu);
+        let mut v = Vec::new();
+        if self.cfg.b("ov_low") && self.cfg.b("overlay_fps") {
+            if let Some(l) = self.ov.fps.low.get() {
+                v.push((format!("1% {l:.0}"), fps_color(l)));
+            }
+        }
+        if want_gpu {
+            if let Some((load, temp)) = self.ov.hw.gpu {
+                let t = temp.map(|t| format!(" {t}°")).unwrap_or_default();
+                v.push((format!("GPU {load}%{t}"), temp.map_or(load_color(load as f64), temp_color)));
+            }
+        }
+        if want_cpu {
+            if let Some(c) = self.ov.hw.cpu {
+                v.push((format!("CPU {c:.0}%"), load_color(c)));
+            }
+        }
+        v
     }
 
     fn ov_ensure_window(&mut self) {
@@ -754,8 +893,14 @@ impl App {
                 th = th.max(sz.cy);
                 x += sz.cx + gap;
             }
-            let ww = x - gap + (6.0 * sc) as i32 + o;
-            let hh = th + (4.0 * sc) as i32 + 2 * o;
+            let style = self.cfg.s("ov_style"); // "" — обводка, "panel" — плашка, "shadow" — тень
+            let panel = style == "panel";
+            let pad_x = if panel { (6.0 * sc) as i32 } else { 0 };
+            let graph: Vec<f64> = self.ov.graph.iter().copied().collect();
+            let gh = if graph.len() >= 2 { (34.0 * sc) as i32 } else { 0 };
+            let ww = (x - gap + (6.0 * sc) as i32 + o + 2 * pad_x).max(if gh > 0 { (170.0 * sc) as i32 } else { 0 });
+            let text_h = th + (4.0 * sc) as i32 + 2 * o;
+            let hh = text_h + if gh > 0 { gh + (4.0 * sc) as i32 } else { 0 };
             let ty = (2.0 * sc) as i32 + o;
 
             // две маски: обводка и сам текст
@@ -782,17 +927,23 @@ impl App {
             SetTextColor(dc, 0xFFFFFF);
             let old = SelectObject(dc, b_out);
             for (rx, wt, _, _) in &runs {
-                for dx in [-o, 0, o] {
-                    for dy in [-o, 0, o] {
-                        if dx != 0 || dy != 0 {
-                            TextOutW(dc, rx + dx + o, ty + dy, wt.as_ptr(), (wt.len() - 1) as i32);
+                let rx = rx + pad_x;
+                if style == "shadow" {
+                    // мягкая тень вниз-вправо
+                    TextOutW(dc, rx + o + o, ty + o + o, wt.as_ptr(), (wt.len() - 1) as i32);
+                } else if !panel {
+                    for dx in [-o, 0, o] {
+                        for dy in [-o, 0, o] {
+                            if dx != 0 || dy != 0 {
+                                TextOutW(dc, rx + dx + o, ty + dy, wt.as_ptr(), (wt.len() - 1) as i32);
+                            }
                         }
                     }
                 }
             }
             SelectObject(dc, b_txt);
             for (rx, wt, _, _) in &runs {
-                TextOutW(dc, rx + o, ty, wt.as_ptr(), (wt.len() - 1) as i32);
+                TextOutW(dc, rx + pad_x + o, ty, wt.as_ptr(), (wt.len() - 1) as i32);
             }
             GdiFlush();
             let n = (ww * hh) as usize;
@@ -804,11 +955,23 @@ impl App {
                     let i = (yy * ww + xx) as usize;
                     let cov = |p: u32| ((p >> 16) & 0xff).max((p >> 8) & 0xff).max(p & 0xff);
                     let (fo, ft) = (cov(po[i]), cov(pt[i]));
-                    let col = runs.iter().find(|(rx, _, w_, _)| xx >= rx + o - 1 && xx <= rx + o + w_ + 1)
+                    let col = runs.iter().find(|(rx, _, w_, _)| xx >= rx + pad_x + o - 1 && xx <= rx + pad_x + o + w_ + 1)
                         .map(|r| r.3).unwrap_or(0xffffff);
                     let (r, g, b) = ((col >> 16) & 0xff, (col >> 8) & 0xff, col & 0xff);
+                    let fo = if style == "shadow" { fo * 3 / 4 } else { fo };
                     let mut a = fo.max(ft);
                     let (mut pr, mut pg, mut pb) = (r * ft / 255, g * ft / 255, b * ft / 255);
+                    // плашка (и подложка под графиком): полупрозрачный тёмный фон под текстом
+                    let under = panel || (gh > 0 && yy >= text_h);
+                    if under && !moving {
+                        let bg_a = 165u32;
+                        let rest = 255 - a;
+                        let add = bg_a * rest / 255;
+                        pr += 0x10 * add / 255;
+                        pg += 0x14 * add / 255;
+                        pb += 0x1a * add / 255;
+                        a += add;
+                    }
                     if moving {
                         // в режиме перетаскивания — видимая плашка
                         let bg_a = 200u32;
@@ -822,12 +985,17 @@ impl App {
                     po[i] = (a << 24) | (pr << 16) | (pg << 8) | pb;
                 }
             }
+            if gh > 0 {
+                draw_graph(po, ww, hh, text_h, gh, &graph, self.cfg.s("ov_graph") == "ping", sc);
+            }
             SelectObject(dc, b_out);
             let (x, y) = self.ov_place(ww, hh);
             let pt_ = POINT { x, y };
             let size = SIZE { cx: ww, cy: hh };
             let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+            let opacity = self.cfg.f("ov_opacity").unwrap_or(1.0).clamp(0.2, 1.0);
+            let alpha = if moving { 255 } else { (255.0 * opacity) as u8 };
+            let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 1 };
             UpdateLayeredWindow(self.ov.hwnd, screen, &pt_, &size, dc, &src, 0, &blend, ULW_ALPHA);
             SetWindowPos(self.ov.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SelectObject(dc, old);

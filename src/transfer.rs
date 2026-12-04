@@ -105,3 +105,21 @@ pub fn pick_color(owner: HWND, init: u32) -> Option<u32> {
         (ChooseColorW(&mut cc) != 0).then(|| to_cr(cc.rgbResult))
     }
 }
+
+/// Системный выбор шрифта. Возвращает имя шрифта.
+pub fn pick_font(owner: HWND, cur: &str) -> Option<String> {
+    use windows_sys::Win32::Graphics::Gdi::LOGFONTW;
+    unsafe {
+        let mut lf: LOGFONTW = std::mem::zeroed();
+        let face = w(if cur.is_empty() { "Segoe UI" } else { cur });
+        let n = face.len().min(31);
+        lf.lfFaceName[..n].copy_from_slice(&face[..n]);
+        lf.lfHeight = -12;
+        let mut cf: CHOOSEFONTW = std::mem::zeroed();
+        cf.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
+        cf.hwndOwner = owner;
+        cf.lpLogFont = &mut lf;
+        cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS | CF_NOSIZESEL | CF_NOSTYLESEL;
+        (ChooseFontW(&mut cf) != 0).then(|| from_w(&lf.lfFaceName)).filter(|s| !s.is_empty())
+    }
+}

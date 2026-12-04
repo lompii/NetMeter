@@ -18,6 +18,8 @@ mod i18n;
 mod apps;
 mod update;
 mod transfer;
+mod hw;
+mod lan;
 mod settings;
 mod banner;
 mod store;
@@ -106,6 +108,8 @@ const ID_OV_RTSS: usize = 431;
 const ID_OV_MODE: usize = 440; // + 0 только FPS, 1 только пинг, 2 оба
 const ID_APPS: usize = 490;
 const ID_UPDATE: usize = 491;
+const ID_LAN: usize = 492;
+const ID_ROLLBACK: usize = 493;
 
 const OV_POS: [(&str, &str); 5] = [("tl", "Слева сверху"), ("tc", "По центру сверху"), ("tr", "Справа сверху"),
                                    ("bl", "Слева снизу"), ("br", "Справа снизу")];
@@ -184,6 +188,7 @@ struct App {
     mirrors: Vec<(HWND, HWND)>,
     apps: apps::Apps,
     upd: update::Upd,
+    lan: lan::Lan,
 }
 
 thread_local! {
@@ -209,11 +214,20 @@ impl App {
                     DeleteObject(f);
                 }
             }
-            let px = -((9.0 * self.scale * 96.0 / 72.0).round() as i32);
+            // скин «Крупный» — шрифт больше; свой шрифт — из настроек
+            let pt = if self.cfg.s("skin") == "big" { 10.5 } else { 9.0 };
+            let px = -((pt * self.scale * 96.0 / 72.0).round() as i32);
             let px_sym = -((15.0 * self.scale * 96.0 / 72.0).round() as i32);
+            let face = self.cfg.s("widget_font");
+            let (f_norm, f_bold, wb) = if face.is_empty() {
+                ("Segoe UI".to_string(), "Segoe UI Semibold".to_string(), 600)
+            } else {
+                (face.clone(), face, 700)
+            };
+            let minimal = self.cfg.s("skin") == "minimal";
             self.font_sym = CreateFontW(px_sym, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w("Segoe UI Symbol").as_ptr());
-            self.font = CreateFontW(px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w("Segoe UI").as_ptr());
-            self.font_b = CreateFontW(px, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w("Segoe UI Semibold").as_ptr());
+            self.font = CreateFontW(px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w(&f_norm).as_ptr());
+            self.font_b = CreateFontW(px, 0, 0, 0, if minimal { 400 } else { wb }, 0, 0, 0, 1, 0, 0, 4, 0, w(&f_bold).as_ptr());
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             SelectObject(dc, self.font_b);
             let mut tm: TEXTMETRICW = std::mem::zeroed();
@@ -486,6 +500,23 @@ impl App {
         }
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
+        // свой цвет цифр
+        if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
+            let c = Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+            for (i, it) in v.iter_mut().enumerate() {
+                if i % 2 == 1 && it.1 .0 == pal.fg.0 && it.1 .1 == pal.fg.1 && it.1 .2 == pal.fg.2 {
+                    it.1 = c;
+                }
+            }
+        }
+        // «Минимализм»: значки приглушённые, цветным остаётся только пинг
+        if self.cfg.s("skin") == "minimal" {
+            for (i, it) in v.iter_mut().enumerate() {
+                if i % 2 == 0 && it.0 != "●" {
+                    it.1 = pal.dim;
+                }
+            }
+        }
         v
     }
 
@@ -550,6 +581,13 @@ impl App {
             GdiFlush();
 
             let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w_ * h_) as usize);
+            let skin = self.cfg.s("skin");
+            // RGB: цвет бежит по виджету слева направо и меняется со временем
+            let phase = if skin == "rgb" {
+                (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 6000) as f64 / 6000.0
+            } else {
+                0.0
+            };
             for yy in 0..h_ {
                 for xx in 0..w_ {
                     let i = (yy * w_ + xx) as usize;
@@ -559,12 +597,19 @@ impl App {
                         px[i] = 0x0100_0000; // альфа 1 — невидимо, но кликабельно
                         continue;
                     }
-                    let col = runs.iter().find(|(r, _)| xx >= r.left && xx < r.right && yy >= r.top && yy < r.bottom)
-                        .map(|(_, c)| *c).unwrap_or(Rgb(255, 255, 255));
+                    let col = if skin == "rgb" {
+                        hue(phase + xx as f64 / (w_ as f64 * 1.5))
+                    } else {
+                        runs.iter().find(|(r, _)| xx >= r.left && xx < r.right && yy >= r.top && yy < r.bottom)
+                            .map(|(_, c)| *c).unwrap_or(Rgb(255, 255, 255))
+                    };
                     let a = cov;
                     px[i] = (a << 24) | ((col.0 as u32 * a / 255) << 16) | ((col.1 as u32 * a / 255) << 8)
                         | (col.2 as u32 * a / 255);
                 }
+            }
+            if skin == "neon" || skin == "rgb" {
+                glow(px, w_, h_, self.s(3.0).max(2), if skin == "neon" { 1.0 } else { 0.7 });
             }
 
             let pt = POINT { x: self.pos.0, y: self.pos.1 };
@@ -620,6 +665,7 @@ impl App {
         self.auto_tick();
         self.apps_tick();
         self.update_tick();
+        self.lan_tick();
         self.render();
     }
 
@@ -835,7 +881,9 @@ impl App {
         menu::item(tl, ID_T_NETSET, "Параметры сети Windows", false);
         menu::item(tl, ID_T_NCPA, "Сетевые подключения", false);
         menu::sep(tl);
+        menu::item(tl, ID_LAN, "Кто в моей сети", false);
         menu::item(tl, ID_UPDATE, "Проверить обновления", false);
+        menu::item(tl, ID_ROLLBACK, "Другая версия (откат)…", false);
         menu::submenu(m, tl, "Инструменты");
         menu::sep(m);
         menu::item(m, ID_EXIT, "Выход", false);
@@ -998,6 +1046,8 @@ impl App {
             }
             ID_APPS => apps::open_window(),
             ID_UPDATE => self.update_check_now(),
+            ID_LAN => lan::open_window(),
+            ID_ROLLBACK => update::open_rollback(),
             ID_EXIT => unsafe {
                 self.usage.save();
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
@@ -1045,6 +1095,75 @@ impl App {
 }
 
 // ---------------------------------------------------------------- мелочи Win32
+
+/// Цвет радуги: t от 0 до 1 по кругу.
+fn hue(t: f64) -> Rgb {
+    let h = (t.fract() + 1.0).fract() * 6.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as i32 { 0 => (1.0, x, 0.0), 1 => (x, 1.0, 0.0), 2 => (0.0, 1.0, x),
+                                     3 => (0.0, x, 1.0), 4 => (x, 0.0, 1.0), _ => (1.0, 0.0, x) };
+    let f = |v: f64| (90.0 + v * 165.0) as u8;
+    Rgb(f(r), f(g), f(b))
+}
+
+/// Неоновое свечение: размытая копия текста того же цвета под ним.
+/// Пиксели — премультиплицированные ARGB; альфа 1 у фона сохраняется (клики по виджету).
+fn glow(px: &mut [u32], w_: i32, h_: i32, r: i32, strength: f64) {
+    let (w_, h_) = (w_ as usize, h_ as usize);
+    let n = w_ * h_;
+    let mut ch: Vec<[f32; 4]> = px.iter().map(|p| {
+        let a = ((p >> 24) & 0xff) as f32;
+        if a <= 1.0 { [0.0; 4] } else { [((p >> 16) & 0xff) as f32, ((p >> 8) & 0xff) as f32, (p & 0xff) as f32, a] }
+    }).collect();
+    // два прохода размытия «коробкой» по горизонтали и вертикали ≈ гаусс
+    for _ in 0..2 {
+        let mut tmp = vec![[0f32; 4]; n];
+        for y in 0..h_ {
+            for x in 0..w_ {
+                let mut s = [0f32; 4];
+                let (a, b) = (x.saturating_sub(r as usize), (x + r as usize).min(w_ - 1));
+                for xx in a..=b {
+                    let c = ch[y * w_ + xx];
+                    for k in 0..4 { s[k] += c[k]; }
+                }
+                let cnt = (2 * r + 1) as f32;
+                for k in 0..4 { tmp[y * w_ + x][k] = s[k] / cnt; }
+            }
+        }
+        for y in 0..h_ {
+            for x in 0..w_ {
+                let mut s = [0f32; 4];
+                let (a, b) = (y.saturating_sub(r as usize), (y + r as usize).min(h_ - 1));
+                for yy in a..=b {
+                    let c = tmp[yy * w_ + x];
+                    for k in 0..4 { s[k] += c[k]; }
+                }
+                let cnt = (2 * r + 1) as f32;
+                for k in 0..4 { ch[y * w_ + x][k] = s[k] / cnt; }
+            }
+        }
+    }
+    let k = (2.2 * strength) as f32;
+    for i in 0..n {
+        let p = px[i];
+        let a = ((p >> 24) & 0xff) as f32;
+        let g = ch[i];
+        let ga = (g[3] * k).min(255.0);
+        if ga < 1.0 {
+            continue;
+        }
+        // текст поверх свечения
+        let ta = if a <= 1.0 { 0.0 } else { a };
+        let inv = 1.0 - ta / 255.0;
+        let sc = if g[3] > 0.0 { ga / g[3] } else { 0.0 };
+        let comp = |sh: u32, gc: f32| {
+            let t = if ta > 0.0 { ((p >> sh) & 0xff) as f32 } else { 0.0 };
+            (t + (gc * sc).min(255.0) * inv).min(255.0) as u32
+        };
+        let na = (ta + ga * inv).clamp(1.0, 255.0) as u32;
+        px[i] = (na << 24) | (comp(16, g[0]) << 16) | (comp(8, g[1]) << 8) | comp(0, g[2]);
+    }
+}
 
 fn text_w(dc: HDC, t: &str) -> i32 {
     unsafe {
@@ -1202,7 +1321,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             match wp {
                 TIMER_TICK => { with_app(|a| a.tick()); }
-                TIMER_GUARD => { with_app(|a| a.guard()); }
+                TIMER_GUARD => {
+                    with_app(|a| {
+                        a.guard();
+                        // RGB-скин переливается
+                        if a.cfg.s("skin") == "rgb" && !a.hidden {
+                            a.render();
+                        }
+                    });
+                }
                 TIMER_OVERLAY => { with_app(|a| a.overlay_update()); }
                 TIMER_HOTKEY => { with_app(|a| a.hotkey_poll()); }
                 _ => {}
@@ -1440,6 +1567,7 @@ fn main() {
             mirrors: Vec::new(),
             apps: apps::Apps::default(),
             upd: Default::default(),
+            lan: lan::Lan::default(),
         };
         app.make_fonts();
         app.update_shortcut(false);

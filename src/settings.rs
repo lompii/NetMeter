@@ -37,6 +37,14 @@ struct Snap {
     upd_on: bool,
     custom_bg: u32,
     custom_acc: u32,
+    skin: String,
+    ov_low: bool,
+    ov_gpu: bool,
+    ov_cpu: bool,
+    ov_graph: String,
+    ov_style: String,
+    ov_opacity: f64,
+    lan_watch: bool,
 }
 
 fn snap() -> Option<Snap> {
@@ -78,6 +86,14 @@ fn snap() -> Option<Snap> {
             upd_on: a.updates_on(),
             custom_bg: a.cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32),
             custom_acc: a.cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32),
+            skin: a.cfg.s("skin"),
+            ov_low: a.cfg.b("ov_low"),
+            ov_gpu: a.cfg.b("ov_gpu"),
+            ov_cpu: a.cfg.b("ov_cpu"),
+            ov_graph: a.cfg.s("ov_graph"),
+            ov_style: a.cfg.s("ov_style"),
+            ov_opacity: a.cfg.f("ov_opacity").unwrap_or(1.0),
+            lan_watch: a.cfg.b("lan_watch"),
         }
     })
 }
@@ -108,6 +124,18 @@ fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
 const TABS: [&str; 5] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Система"];
 const POS: [(&str, &str); 5] = [("tl", "↖ Слева сверху"), ("tc", "↑ Сверху"), ("tr", "↗ Справа сверху"),
                                 ("bl", "↙ Слева снизу"), ("br", "↘ Справа снизу")];
+const SKINS: [(&str, &str); 5] = [("", "Обычный"), ("neon", "Неон"), ("minimal", "Минимализм"), ("rgb", "RGB"), ("big", "Крупный")];
+const GRAPHS: [(&str, &str); 3] = [("", "Нет"), ("fps", "FPS"), ("ping", "Пинг")];
+const STYLES: [(&str, &str); 3] = [("", "Обводка"), ("panel", "Плашка"), ("shadow", "Тень")];
+const OPACITY: [f64; 4] = [1.0, 0.8, 0.6, 0.4];
+
+fn widget_restyle() {
+    with_app(|a| {
+        a.make_fonts();
+        a.place();
+    });
+}
+
 const SCALES: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
@@ -146,6 +174,42 @@ pub fn open(tab: usize) {
                 if u.check("Прятать виджет, когда игра на весь экран", &mut v) {
                     set("hide_fullscreen", json!(v));
                 }
+                u.text("Стиль виджета:", ui::FG);
+                u.gap(4.0);
+                let labels: Vec<&str> = SKINS.iter().map(|x| x.1).collect();
+                if let Some(i) = u.choice(&labels, SKINS.iter().position(|x| x.0 == s.skin)) {
+                    with_app(|a| a.cfg.set("skin", json!(SKINS[i].0)));
+                    widget_restyle();
+                }
+                u.gap(4.0);
+                let (mut fnt, mut col, mut rst) = (false, false, false);
+                u.row(|u| {
+                    fnt = u.button("Шрифт…", false);
+                    col = u.button("Цвет цифр…", false);
+                    rst = u.button("Сбросить шрифт и цвет", false);
+                });
+                if fnt {
+                    let cur = with_app(|a| a.cfg.s("widget_font")).unwrap_or_default();
+                    if let Some(f) = crate::transfer::pick_font(u.hwnd, &cur) {
+                        with_app(|a| a.cfg.set("widget_font", json!(f)));
+                        widget_restyle();
+                    }
+                }
+                if col {
+                    let cur = with_app(|a| a.cfg.f("widget_color").map(|c| c as u32)).flatten().unwrap_or(0xffffff);
+                    if let Some(c) = crate::transfer::pick_color(u.hwnd, cur) {
+                        set("widget_color", json!(c));
+                    }
+                }
+                if rst {
+                    with_app(|a| {
+                        a.cfg.v.remove("widget_font");
+                        a.cfg.v.remove("widget_color");
+                        a.cfg.save();
+                    });
+                    widget_restyle();
+                }
+                u.gap(10.0);
                 let mut v = s.multi;
                 if u.check("Виджет на всех мониторах с панелью задач", &mut v) {
                     with_app(|a| {
@@ -235,6 +299,37 @@ pub fn open(tab: usize) {
                     }
                 }
                 u.text("Для FPS нужен запуск от имени администратора.", ui::DIM);
+                u.gap(6.0);
+                for (key, label, cur) in [("ov_low", "1% low — насколько сильны просадки FPS", s.ov_low),
+                                          ("ov_gpu", "Видеокарта: загрузка и температура (NVIDIA)", s.ov_gpu),
+                                          ("ov_cpu", "Процессор: загрузка", s.ov_cpu)] {
+                    let mut v = cur;
+                    if u.check(label, &mut v) {
+                        set(key, json!(v));
+                    }
+                }
+                u.gap(8.0);
+                u.text("График в оверлее:", ui::FG);
+                u.gap(4.0);
+                let gl: Vec<&str> = GRAPHS.iter().map(|x| x.1).collect();
+                if let Some(i) = u.choice(&gl, GRAPHS.iter().position(|x| x.0 == s.ov_graph)) {
+                    set("ov_graph", json!(GRAPHS[i].0));
+                }
+                u.gap(8.0);
+                u.text("Стиль оверлея:", ui::FG);
+                u.gap(4.0);
+                let sl: Vec<&str> = STYLES.iter().map(|x| x.1).collect();
+                if let Some(i) = u.choice(&sl, STYLES.iter().position(|x| x.0 == s.ov_style)) {
+                    set("ov_style", json!(STYLES[i].0));
+                }
+                u.gap(8.0);
+                u.text("Прозрачность:", ui::FG);
+                u.gap(4.0);
+                let ol: Vec<String> = OPACITY.iter().map(|v| format!("{:.0}%", v * 100.0)).collect();
+                let or: Vec<&str> = ol.iter().map(|x| x.as_str()).collect();
+                if let Some(i) = u.choice(&or, OPACITY.iter().position(|v| (v - s.ov_opacity).abs() < 0.01)) {
+                    set("ov_opacity", json!(OPACITY[i]));
+                }
                 u.gap(8.0);
                 u.text(&format!("Показать / скрыть в игре: {}", s.ov_keys), ui::FG);
                 u.gap(4.0);
@@ -361,6 +456,17 @@ pub fn open(tab: usize) {
                 }
                 u.text("Когда трафик за месяц подходит к лимиту, Σ на виджете становится оранжевым, а потом красным.", ui::DIM);
                 u.gap(12.0);
+                u.section("Кто в моей сети");
+                let mut v = s.lan_watch;
+                if u.check("Следить за сетью и сообщать о новых устройствах", &mut v) {
+                    set("lan_watch", json!(v));
+                }
+                u.row(|u| {
+                    if u.button("Открыть список устройств", false) {
+                        crate::lan::open_window();
+                    }
+                });
+                u.gap(12.0);
                 u.section("Обновления");
                 let mut v = s.upd_on;
                 if u.check("Проверять обновления на GitHub", &mut v) {
@@ -372,6 +478,11 @@ pub fn open(tab: usize) {
                     }
                 });
                 u.text(&format!("{} {}", crate::i18n::tr("установленная версия"), crate::update::CURRENT), ui::DIM);
+                u.row(|u| {
+                    if u.button("Другая версия (откат)…", false) {
+                        crate::update::open_rollback();
+                    }
+                });
                 u.gap(12.0);
                 u.section("Перенос настроек");
                 u.text("Настройки и статистика трафика сохраняются в один файл — его можно перенести на другой ПК.", ui::DIM);
