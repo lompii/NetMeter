@@ -1,0 +1,4 @@
+target/
+dist/
+payload/NetMeter.exe
+payload/PresentMon.exe
