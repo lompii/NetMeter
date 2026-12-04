@@ -1,0 +1,60 @@
+# Сборка установщика на GitHub и прикрепление его к релизу.
+# Запуск: вручную (Actions → Release → Run workflow) или пушем тега vX.Y.
+# Версия берётся из Cargo.toml: 1.4.0 → тег v1.4, файл NetMeterSetup-1.4.exe.
+# Если релиза с этим тегом нет — создаётся черновик; опубликовать его можно потом.
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Инструменты (Rust + mingw-w64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mingw-w64
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+
+      - name: PresentMon 2.3.1 (Intel, MIT)
+        run: |
+          curl -fsSL -o payload/PresentMon.exe \
+            https://github.com/GameTechDev/PresentMon/releases/download/v2.3.1/PresentMon-2.3.1-x64.exe
+          echo "364e5d98d4d134bd54dd25c22ed2ca2f4883f8bc3ed6502bee0c151e3436d30c  payload/PresentMon.exe" | sha256sum -c
+
+      - name: Сборка
+        run: sh ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetMeter
+          path: dist/
+
+      - name: Прикрепить установщик к релизу
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 | sed 's/\.0$//')
+          TAG="v$VER"
+          FILE="dist/NetMeterSetup-$VER.exe"
+          NAME=$(basename "$FILE")
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -n1)
+          if [ -z "$ID" ]; then
+            ID=$(gh api -X POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$TAG" -f name="NetMeter $VER" -F draft=true --jq .id)
+          fi
+          for A in $(gh api "repos/$GITHUB_REPOSITORY/releases/$ID/assets" --jq ".[] | select(.name==\"$NAME\") | .id"); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$A"
+          done
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$FILE" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$ID/assets?name=$NAME" > /dev/null
+          echo "Прикреплён $NAME к релизу $TAG (id $ID)"
