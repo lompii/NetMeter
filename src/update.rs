@@ -232,11 +232,14 @@ fn install_release(st: Upd, rel: Release) {
         match r {
             Ok(p) => {
                 log(&format!("обновление: скачано {}, запускаю установщик", p.display()));
-                let ok = std::process::Command::new(&p).arg("--update").spawn().is_ok();
-                if ok {
-                    with_app_exit();
-                } else {
-                    st.lock().unwrap().error = "не удалось запустить установщик".into();
+                match launch(&p) {
+                    Ok(()) => with_app_exit(),
+                    Err(e) => {
+                        log(&format!("обновление: не удалось запустить установщик: {e}"));
+                        let mut g = st.lock().unwrap();
+                        g.error = format!("не удалось запустить установщик ({e})");
+                        g.downloading = false;
+                    }
                 }
             }
             Err(e) => {
@@ -247,6 +250,27 @@ fn install_release(st: Upd, rel: Release) {
             }
         }
     });
+}
+
+/// Запустить скачанный установщик. Свежий exe может несколько секунд держать антивирус —
+/// поэтому несколько попыток, а напоследок — через оболочку Windows (она же спросит права, если нужно).
+fn launch(p: &std::path::Path) -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(700));
+    let mut last = String::new();
+    for _ in 0..10 {
+        match std::process::Command::new(p).arg("--update").spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last = e.to_string();
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+        }
+    }
+    let r = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), w("open").as_ptr(),
+            w(&p.display().to_string()).as_ptr(), w("--update").as_ptr(), std::ptr::null(), 1)
+    } as isize;
+    if r > 32 { Ok(()) } else { Err(format!("{last}; ShellExecute {r}")) }
 }
 
 /// Попросить главное окно закрыться (из любого потока).
@@ -435,7 +459,12 @@ impl App {
     }
 
     pub fn update_check_now(&mut self) {
-        self.upd.lock().unwrap().up_to_date = false;
+        {
+            let mut g = self.upd.lock().unwrap();
+            g.up_to_date = false;
+            // окно уже открыто вручную — автоматически второе не открываем
+            g.shown = true;
+        }
         check(self.upd.clone());
         open_window(self.upd.clone());
     }
@@ -445,8 +474,27 @@ impl App {
     }
 }
 
-/// Окно «Обновление NetMeter».
+/// Окно обновления уже открыто — не открываем второе, а показываем его.
+static WIN: Mutex<isize> = Mutex::new(0);
+
+/// Окно «Обновление NetMeter» (одно на всю программу).
 pub fn open_window(st: Upd) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    {
+        let h = *WIN.lock().unwrap();
+        if h != 0 && unsafe { IsWindow(h as _) } != 0 {
+            unsafe {
+                ShowWindow(h as _, SW_RESTORE);
+                SetForegroundWindow(h as _);
+            }
+            return;
+        }
+    }
+    let h = open_window_inner(st);
+    *WIN.lock().unwrap() = h as isize;
+}
+
+fn open_window_inner(st: Upd) -> windows_sys::Win32::Foundation::HWND {
     ui::open("Обновление NetMeter", 480.0, 300, Box::new(move |u| {
         let g = st.lock().unwrap();
         let mut keep = true;
@@ -514,5 +562,5 @@ pub fn open_window(st: Upd) {
             _ => {}
         }
         keep
-    }));
+    }))
 }
