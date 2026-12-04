@@ -46,7 +46,7 @@ use util::*;
 
 // ---------------------------------------------------------------- цвета
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Rgb(u8, u8, u8);
 
 const C_GOOD: Rgb = Rgb(0x81, 0xc7, 0x84);
@@ -552,6 +552,8 @@ impl App {
                         pad + self.col_icon + self.s(3.0) + self.col_val + self.s(6.0),
                         pad + (self.col_icon + self.s(3.0)) * 2 + self.col_val + self.s(6.0)];
             let mut runs: Vec<(RECT, Rgb)> = Vec::new();
+            // неон: для каждой надписи — (цвет текста, цвет свечения) по смыслу показателя
+            let mut neon: Vec<(Rgb, Rgb)> = Vec::new();
             for (i, (t, col, bold)) in texts.iter().enumerate() {
                 let row = (i / 4) as i32;
                 let c = i % 4;
@@ -564,6 +566,7 @@ impl App {
                 let wt = w(t);
                 TextOutW(dc, x, y, wt.as_ptr(), (wt.len() - 1) as i32);
                 runs.push((RECT { left: x - 1, top: y, right: x + tw + 2, bottom: y + self.line_h }, *col));
+                neon.push(neon_pair(&texts[i - i % 2].0, texts[i - i % 2].1, self.light));
             }
             if self.theme.festive() {
                 // символ темы слева: ❄ ✿ ☀ ☂
@@ -577,6 +580,8 @@ impl App {
                 let c = self.theme.sym_col;
                 runs.push((RECT { left: x - 1, top: y, right: x + tw + 2, bottom: y + tm.tmHeight },
                            Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)));
+                let g = Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                neon.push((mix_rgb(g, if self.light { Rgb(0, 0, 0) } else { Rgb(255, 255, 255) }, 0.6), g));
             }
             GdiFlush();
 
@@ -588,28 +593,29 @@ impl App {
             } else {
                 0.0
             };
-            for yy in 0..h_ {
-                for xx in 0..w_ {
-                    let i = (yy * w_ + xx) as usize;
-                    let p = px[i];
-                    let cov = ((p >> 16) & 0xff).max((p >> 8) & 0xff).max(p & 0xff);
-                    if cov == 0 {
-                        px[i] = 0x0100_0000; // альфа 1 — невидимо, но кликабельно
-                        continue;
+            if skin == "neon" {
+                neon_render(px, w_, h_, &runs, &neon, self.scale, self.light);
+            } else {
+                for yy in 0..h_ {
+                    for xx in 0..w_ {
+                        let i = (yy * w_ + xx) as usize;
+                        let p = px[i];
+                        let cov = ((p >> 16) & 0xff).max((p >> 8) & 0xff).max(p & 0xff);
+                        if cov == 0 {
+                            px[i] = 0x0100_0000; // альфа 1 — невидимо, но кликабельно
+                            continue;
+                        }
+                        let col = if skin == "rgb" {
+                            rgb_wave(phase + xx as f64 / w_ as f64 * 0.45, self.light)
+                        } else {
+                            runs.iter().find(|(r, _)| xx >= r.left && xx < r.right && yy >= r.top && yy < r.bottom)
+                                .map(|(_, c)| *c).unwrap_or(Rgb(255, 255, 255))
+                        };
+                        let a = cov;
+                        px[i] = (a << 24) | ((col.0 as u32 * a / 255) << 16) | ((col.1 as u32 * a / 255) << 8)
+                            | (col.2 as u32 * a / 255);
                     }
-                    let col = if skin == "rgb" {
-                        hue(phase + xx as f64 / (w_ as f64 * 1.5))
-                    } else {
-                        runs.iter().find(|(r, _)| xx >= r.left && xx < r.right && yy >= r.top && yy < r.bottom)
-                            .map(|(_, c)| *c).unwrap_or(Rgb(255, 255, 255))
-                    };
-                    let a = cov;
-                    px[i] = (a << 24) | ((col.0 as u32 * a / 255) << 16) | ((col.1 as u32 * a / 255) << 8)
-                        | (col.2 as u32 * a / 255);
                 }
-            }
-            if skin == "neon" || skin == "rgb" {
-                glow(px, w_, h_, self.s(3.0).max(2), if skin == "neon" { 1.0 } else { 0.7 });
             }
 
             let pt = POINT { x: self.pos.0, y: self.pos.1 };
@@ -1096,72 +1102,109 @@ impl App {
 
 // ---------------------------------------------------------------- мелочи Win32
 
-/// Цвет радуги: t от 0 до 1 по кругу.
-fn hue(t: f64) -> Rgb {
+fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let f = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).round() as u8;
+    Rgb(f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+}
+
+/// RGB-скин: насыщенный плавный перелив (HSV), на светлой панели — темнее, чтобы читалось.
+fn rgb_wave(t: f64, light: bool) -> Rgb {
     let h = (t.fract() + 1.0).fract() * 6.0;
-    let x = 1.0 - (h % 2.0 - 1.0).abs();
-    let (r, g, b) = match h as i32 { 0 => (1.0, x, 0.0), 1 => (x, 1.0, 0.0), 2 => (0.0, 1.0, x),
-                                     3 => (0.0, x, 1.0), 4 => (x, 0.0, 1.0), _ => (1.0, 0.0, x) };
-    let f = |v: f64| (90.0 + v * 165.0) as u8;
+    let (s, v) = if light { (0.95, 0.62) } else { (0.72, 1.0) };
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as i32 { 0 => (c, x, 0.0), 1 => (x, c, 0.0), 2 => (0.0, c, x),
+                                     3 => (0.0, x, c), 4 => (x, 0.0, c), _ => (c, 0.0, x) };
+    let m = v - c;
+    let f = |u: f64| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     Rgb(f(r), f(g), f(b))
 }
 
-/// Неоновое свечение: размытая копия текста того же цвета под ним.
-/// Пиксели — премультиплицированные ARGB; альфа 1 у фона сохраняется (клики по виджету).
-fn glow(px: &mut [u32], w_: i32, h_: i32, r: i32, strength: f64) {
-    let (w_, h_) = (w_ as usize, h_ as usize);
-    let n = w_ * h_;
-    let mut ch: Vec<[f32; 4]> = px.iter().map(|p| {
-        let a = ((p >> 24) & 0xff) as f32;
-        if a <= 1.0 { [0.0; 4] } else { [((p >> 16) & 0xff) as f32, ((p >> 8) & 0xff) as f32, (p & 0xff) as f32, a] }
-    }).collect();
-    // два прохода размытия «коробкой» по горизонтали и вертикали ≈ гаусс
-    for _ in 0..2 {
-        let mut tmp = vec![[0f32; 4]; n];
-        for y in 0..h_ {
-            for x in 0..w_ {
-                let mut s = [0f32; 4];
-                let (a, b) = (x.saturating_sub(r as usize), (x + r as usize).min(w_ - 1));
-                for xx in a..=b {
-                    let c = ch[y * w_ + xx];
-                    for k in 0..4 { s[k] += c[k]; }
-                }
-                let cnt = (2 * r + 1) as f32;
-                for k in 0..4 { tmp[y * w_ + x][k] = s[k] / cnt; }
-            }
+/// Неон: цвет свечения по показателю (скорость — голубой, отдача — розовый, пинг — по качеству,
+/// трафик — фиолетовый или по лимиту). Текст — почти белый с оттенком свечения (на светлой панели — тёмный).
+fn neon_pair(icon: &str, icon_col: Rgb, light: bool) -> (Rgb, Rgb) {
+    let glow = match icon {
+        "↓" => Rgb(0x00, 0xe5, 0xff),
+        "↑" => Rgb(0xff, 0x2b, 0xd6),
+        "●" | "Σ" => {
+            let c = icon_col;
+            if c == C_GOOD { Rgb(0x39, 0xff, 0x7a) }
+            else if c == C_MID { Rgb(0xff, 0xe1, 0x4d) }
+            else if c == C_BAD { Rgb(0xff, 0x4d, 0x4d) }
+            else if c == C_LOSS || c == C_WARN { Rgb(0xff, 0x8c, 0x3c) }
+            else if icon == "Σ" { Rgb(0xa8, 0x5c, 0xff) }
+            else { Rgb(0xb0, 0xb0, 0xb0) }
         }
-        for y in 0..h_ {
-            for x in 0..w_ {
-                let mut s = [0f32; 4];
-                let (a, b) = (y.saturating_sub(r as usize), (y + r as usize).min(h_ - 1));
-                for yy in a..=b {
-                    let c = tmp[yy * w_ + x];
-                    for k in 0..4 { s[k] += c[k]; }
-                }
-                let cnt = (2 * r + 1) as f32;
-                for k in 0..4 { ch[y * w_ + x][k] = s[k] / cnt; }
-            }
+        _ => Rgb(0x00, 0xe5, 0xff),
+    };
+    let text = if light { mix_rgb(glow, Rgb(0, 0, 0), 0.45) } else { mix_rgb(glow, Rgb(255, 255, 255), 0.82) };
+    (text, glow)
+}
+
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if r == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let k = (2 * r + 1) as f32;
+    let mut tmp = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (x.saturating_sub(r), (x + r).min(w - 1));
+            tmp[y * w + x] = src[y * w + a..=y * w + b].iter().sum::<f32>() / k;
         }
     }
-    let k = (2.2 * strength) as f32;
-    for i in 0..n {
-        let p = px[i];
-        let a = ((p >> 24) & 0xff) as f32;
-        let g = ch[i];
-        let ga = (g[3] * k).min(255.0);
-        if ga < 1.0 {
-            continue;
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (y.saturating_sub(r), (y + r).min(h - 1));
+            out[y * w + x] = (a..=b).map(|yy| tmp[yy * w + x]).sum::<f32>() / k;
         }
-        // текст поверх свечения
-        let ta = if a <= 1.0 { 0.0 } else { a };
-        let inv = 1.0 - ta / 255.0;
-        let sc = if g[3] > 0.0 { ga / g[3] } else { 0.0 };
-        let comp = |sh: u32, gc: f32| {
-            let t = if ta > 0.0 { ((p >> sh) & 0xff) as f32 } else { 0.0 };
-            (t + (gc * sc).min(255.0) * inv).min(255.0) as u32
-        };
-        let na = (ta + ga * inv).clamp(1.0, 255.0) as u32;
-        px[i] = (na << 24) | (comp(16, g[0]) << 16) | (comp(8, g[1]) << 8) | comp(0, g[2]);
+    }
+    out
+}
+
+/// Рисует неон: чёткий текст + узкое и широкое свечение цвета показателя.
+/// На входе в `px` — белый текст (покрытие), на выходе — премультиплицированные ARGB.
+fn neon_render(px: &mut [u32], w_: i32, h_: i32, runs: &[(RECT, Rgb)], neon: &[(Rgb, Rgb)], scale: f64, light: bool) {
+    let (w, h) = (w_ as usize, h_ as usize);
+    let cov: Vec<f32> = px.iter().map(|p| (((p >> 16) & 0xff).max((p >> 8) & 0xff).max(p & 0xff)) as f32).collect();
+    let r1 = (1.0 * scale).round().max(1.0) as usize;
+    let r2 = (2.0 * scale).round().max(2.0) as usize;
+    let g1 = box_blur(&cov, w, h, r1);
+    let g2 = box_blur(&box_blur(&cov, w, h, r2), w, h, r2);
+    let strength = if light { 0.5 } else { 0.85 };
+    // ближайшая надпись (с запасом по краям — для свечения)
+    let pad = (6.0 * scale) as i32;
+    let pick = |x: i32, y: i32| -> Option<(Rgb, Rgb)> {
+        let mut best: Option<(i32, usize)> = None;
+        for (k, (r, _)) in runs.iter().enumerate() {
+            let dx = if x < r.left { r.left - x } else if x >= r.right { x - r.right + 1 } else { 0 };
+            let dy = if y < r.top { r.top - y } else if y >= r.bottom { y - r.bottom + 1 } else { 0 };
+            let d = dx.max(dy);
+            if d <= pad && best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, k));
+            }
+        }
+        best.and_then(|(_, k)| neon.get(k).copied())
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let a = cov[i];
+            let ga = ((g1[i] * 1.1 + g2[i] * 0.9).min(255.0) * strength).min(255.0);
+            if a < 1.0 && ga < 1.0 {
+                px[i] = 0x0100_0000;
+                continue;
+            }
+            let Some((tc, gc)) = pick(x as i32, y as i32) else {
+                px[i] = 0x0100_0000;
+                continue;
+            };
+            let inv = 1.0 - a / 255.0;
+            let ch = |t: u8, g: u8| ((t as f32 * a / 255.0) + (g as f32 * ga / 255.0) * inv).min(255.0) as u32;
+            let na = (a + ga * inv).clamp(1.0, 255.0) as u32;
+            px[i] = (na << 24) | (ch(tc.0, gc.0) << 16) | (ch(tc.1, gc.1) << 8) | ch(tc.2, gc.2);
+        }
     }
 }
 
@@ -1324,14 +1367,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 TIMER_GUARD => {
                     with_app(|a| {
                         a.guard();
-                        // RGB-скин переливается
-                        if a.cfg.s("skin") == "rgb" && !a.hidden {
+
+                    });
+                }
+                TIMER_OVERLAY => { with_app(|a| a.overlay_update()); }
+                TIMER_HOTKEY => {
+                    with_app(|a| {
+                        a.hotkey_poll();
+                        // RGB-скин переливается плавно (~12 кадров в секунду)
+                        thread_local!(static N: std::cell::Cell<u32> = std::cell::Cell::new(0));
+                        let n = N.with(|n| { n.set(n.get().wrapping_add(1)); n.get() });
+                        if n % 2 == 0 && a.cfg.s("skin") == "rgb" && !a.hidden {
                             a.render();
                         }
                     });
                 }
-                TIMER_OVERLAY => { with_app(|a| a.overlay_update()); }
-                TIMER_HOTKEY => { with_app(|a| a.hotkey_poll()); }
                 _ => {}
             }
             0
