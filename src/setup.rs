@@ -8,6 +8,9 @@
 
 mod ui;
 mod util;
+#[allow(dead_code)]
+mod theme;
+mod i18n;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,7 +25,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use ui::Font;
 use util::*;
 
-const VERSION: &str = "1.3";
+/// Версия из Cargo.toml ("1.4.0" → "1.4"), подставляет build.rs.
+const VERSION: &str = env!("NM_VERSION");
 
 static APP_EXE: &[u8] = include_bytes!("../payload/NetMeter.exe");
 static PM_EXE: &[u8] = include_bytes!("../payload/PresentMon.exe");
@@ -311,11 +315,25 @@ fn header(u: &mut ui::Ui, uninstall: bool) {
 fn main() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) };
     let uninstall = std::env::args().any(|a| a == "--uninstall");
-    let mut page = if uninstall { Page::Uninstall } else { Page::Welcome };
+    // язык — как в NetMeter (или как в Windows)
+    let lang = std::fs::read(data_dir().join("config.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("lang").and_then(|l| l.as_str()).map(String::from)).unwrap_or_default();
+    i18n::init(&lang);
+    // автообновление из NetMeter: ставим поверх с прежними настройками, без вопросов
+    let update = !uninstall && std::env::args().any(|a| a == "--update") && installed_dir().is_some();
+    let mut page = if uninstall { Page::Uninstall } else if update { Page::Progress } else { Page::Welcome };
     let mut dir = installed_dir().unwrap_or_else(default_dir).display().to_string();
     let mut o = Opts { desk: true, start: true, auto: true, run: true };
     let mut keep = true;
     let job: JobS = Arc::new(Mutex::new(Job::default()));
+    if update {
+        o.desk = desktop_dir().map_or(false, |d| d.join("NetMeter.lnk").exists());
+        o.start = start_menu_dir().map_or(false, |d| d.join("NetMeter.lnk").exists());
+        o.auto = reg_get_string(HKEY_CURRENT_USER, RUN_KEY, APP).is_some();
+        let (d, oo, j) = (PathBuf::from(&dir), o.clone(), job.clone());
+        std::thread::spawn(move || do_install(d, oo, j));
+    }
     let un_dir = installed_dir().unwrap_or_else(|| {
         let here = exe_dir();
         if here.file_name().map_or(false, |n| n.to_string_lossy().eq_ignore_ascii_case("uninstall")) {
@@ -325,7 +343,7 @@ fn main() {
         }
     });
 
-    let title = if uninstall { "Удаление NetMeter" } else { "Установка NetMeter" };
+    let title = if uninstall { "Удаление NetMeter" } else if update { "Обновление NetMeter" } else { "Установка NetMeter" };
     let hwnd = ui::open(title, 560.0, 150, Box::new(move |u| {
         header(u, uninstall);
         // результат фоновой работы
@@ -333,6 +351,11 @@ fn main() {
             if let Some(r) = job.lock().unwrap().result.take() {
                 page = match r {
                     Ok(exe) if uninstall => { let _ = exe; Page::Uninstalled }
+                    Ok(exe) if update => {
+                        // обновились — сразу запускаем новую версию и закрываемся
+                        shell_open(&exe);
+                        return false;
+                    }
                     Ok(exe) => Page::Done(exe),
                     Err(e) => Page::Error(e),
                 };
@@ -407,7 +430,7 @@ fn main() {
             }
             Page::Progress => {
                 let g = job.lock().unwrap();
-                u.text_f(if uninstall { "Удаление…" } else { "Установка…" }, ui::FG, Font::Bold);
+                u.text_f(if uninstall { "Удаление…" } else if update { "Обновляю NetMeter…" } else { "Установка…" }, ui::FG, Font::Bold);
                 u.gap(14.0);
                 u.progress(g.frac);
                 u.gap(8.0);

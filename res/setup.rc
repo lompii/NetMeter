@@ -1,8 +1,8 @@
 1 24 "app.manifest"
 1 ICON "netmeter.ico"
 1 VERSIONINFO
-FILEVERSION 1,3,0,0
-PRODUCTVERSION 1,3,0,0
+FILEVERSION @VERC@
+PRODUCTVERSION @VERC@
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -10,11 +10,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "lompii"
       VALUE "FileDescription", "Установщик NetMeter — виджет скорости сети, пинга и FPS"
-      VALUE "FileVersion", "1.3.0"
+      VALUE "FileVersion", "@VER@"
       VALUE "InternalName", "NetMeterSetup"
       VALUE "OriginalFilename", "NetMeterSetup.exe"
       VALUE "ProductName", "Установщик NetMeter"
-      VALUE "ProductVersion", "1.3.0"
+      VALUE "ProductVersion", "@VER@"
     END
   END
   BLOCK "VarFileInfo"

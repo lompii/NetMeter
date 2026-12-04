@@ -108,7 +108,7 @@ fn pm_log(msg: &str) {
 pub struct FpsMeter {
     child: Option<Child>,
     job: HANDLE,
-    data: Arc<Mutex<HashMap<u32, VecDeque<(Instant, f64)>>>>,
+    data: Arc<Mutex<HashMap<(u32, u64), VecDeque<(Instant, f64, f64)>>>>, // (когда пришло, время кадра в PresentMon, мс между кадрами)
     pub status: Arc<Mutex<String>>,
     last_try: Option<Instant>,
 }
@@ -185,6 +185,8 @@ impl FpsMeter {
         std::thread::spawn(move || {
             let mut col_pid = None;
             let mut col_ms = None;
+            let mut col_t = None;
+            let mut col_sc = None;
             let mut seen = HashSet::new();
             for line in BufReader::new(out).lines() {
                 let Ok(line) = line else { break };
@@ -193,6 +195,8 @@ impl FpsMeter {
                     let low: Vec<String> = parts.iter().map(|x| x.trim().to_lowercase()).collect();
                     col_pid = low.iter().position(|x| x == "processid");
                     col_ms = low.iter().position(|x| x == "msbetweenpresents");
+                    col_t = low.iter().position(|x| x == "timeinseconds");
+                    col_sc = low.iter().position(|x| x == "swapchainaddress");
                     *st.lock().unwrap() = "работает".into();
                     pm_log(&format!("заголовок получен, столбцы pid={col_pid:?} ms={col_ms:?}"));
                     continue;
@@ -207,8 +211,14 @@ impl FpsMeter {
                     pm_log(&format!("кадры от {} (pid {pid})", parts[0]));
                 }
                 let mut d = data.lock().unwrap();
-                let q = d.entry(pid).or_default();
-                q.push_back((Instant::now(), ms));
+                // у игры бывает несколько «цепочек» кадров (основная картинка + побочные окна) — считаем раздельно
+                let sc = col_sc.and_then(|c| parts.get(c))
+                    .and_then(|x| u64::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                    .unwrap_or(0);
+                let q = d.entry((pid, sc)).or_default();
+                // точное время кадра — PresentMon отдаёт строки пачками, время прихода неточное
+                let t = col_t.and_then(|c| parts.get(c)).and_then(|x| x.parse::<f64>().ok()).unwrap_or(f64::NAN);
+                q.push_back((Instant::now(), t, ms));
                 if q.len() > 2000 {
                     q.pop_front();
                 }
@@ -238,17 +248,38 @@ impl FpsMeter {
         let now = Instant::now();
         let mut d = self.data.lock().unwrap();
         d.retain(|_, q| {
-            while q.front().map_or(false, |(t, _)| now.duration_since(*t).as_secs_f64() > 3.0) {
+            while q.front().map_or(false, |(t, _, _)| now.duration_since(*t).as_secs_f64() > 3.0) {
                 q.pop_front();
             }
             !q.is_empty()
         });
-        let q = d.get(&pid)?;
-        let vals: Vec<f64> = q.iter().filter(|(t, _)| now.duration_since(*t).as_secs_f64() <= 1.0).map(|x| x.1).collect();
-        if vals.len() < 2 {
-            return None;
+        // основная цепочка кадров игры — та, где кадров больше всего
+        let mut best: Option<(usize, f64)> = None;
+        for ((p, _), q) in d.iter() {
+            if *p != pid {
+                continue;
+            }
+            // цепочка перестала рисовать (свернули) — пропускаем
+            if q.back().map_or(true, |(t, _, _)| now.duration_since(*t).as_secs_f64() > 1.5) {
+                continue;
+            }
+            // ровно последняя секунда по часам самого PresentMon: кадров за секунду = FPS
+            let last = q.back().map(|x| x.1).unwrap_or(f64::NAN);
+            let vals: Vec<f64> = if last.is_finite() {
+                q.iter().filter(|(_, t, _)| t.is_finite() && *t > last - 1.0).map(|x| x.2).collect()
+            } else {
+                q.iter().filter(|(t, _, _)| now.duration_since(*t).as_secs_f64() <= 1.0).map(|x| x.2).collect()
+            };
+            if vals.len() < 2 {
+                continue;
+            }
+            let span: f64 = vals.iter().sum();
+            let f = vals.len() as f64 * 1000.0 / span.max(1.0);
+            if best.map_or(true, |(n, _)| vals.len() > n) {
+                best = Some((vals.len(), f));
+            }
         }
-        Some(1000.0 / (vals.iter().sum::<f64>() / vals.len() as f64))
+        best.map(|b| b.1)
     }
 
     pub fn stop(&mut self) {
@@ -429,6 +460,26 @@ impl App {
             .filter(|v| !v.is_empty()).unwrap_or_else(|| vec![0x11, 0x12])
     }
 
+    /// Показывать ли пинг в оверлее (по умолчанию — да).
+    pub fn ov_ping_on(&self) -> bool {
+        self.cfg.v.get("overlay_ping").and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    /// Что в оверлее: 0 — только FPS, 1 — только пинг, 2 — FPS и пинг.
+    pub fn ov_mode(&self) -> usize {
+        match (self.cfg.b("overlay_fps"), self.ov_ping_on()) {
+            (true, false) => 0,
+            (false, true) => 1,
+            _ => 2,
+        }
+    }
+
+    pub fn set_ov_mode(&mut self, mode: usize) {
+        self.cfg.set("overlay_fps", json!(mode != 1));
+        self.cfg.set("overlay_ping", json!(mode != 0));
+        self.overlay_settings_changed(true);
+    }
+
     fn ov_scale(&self) -> f64 {
         self.cfg.f("ov_scale").filter(|v| *v > 0.2).unwrap_or(1.0)
     }
@@ -568,7 +619,7 @@ impl App {
     /// Пинг для оверлея: (текст, цвет).
     fn ov_ping(&self) -> (String, u32, Option<f64>, f64, String) {
         let p = self.ping.lock().unwrap();
-        let off = self.cfg.offset_for(&p.target, p.is_region(&p.target));
+        let off = self.target_offset(&p.target, p.is_region(&p.target));
         let name = self.auto_game_name().or_else(|| region_name(&p.target).map(|s| en_name(s).to_string())).or_else(|| {
             self.cfg.custom_targets().into_iter().find(|(_, a)| *a == p.target).map(|(n, _)| n)
         }).unwrap_or_else(|| p.target.clone());
@@ -590,6 +641,19 @@ impl App {
         if !self.ov.prepared {
             self.overlay_prepare();
         }
+        // оверлей только в играх: на рабочем столе и в обычных программах прячем
+        if !self.ov.in_move_mode && !crate::autogame::game_in_front(self.widget) {
+            if self.ov.rtss_on {
+                rtss_update("");
+            }
+            if !self.ov.hwnd.is_null() {
+                unsafe { ShowWindow(self.ov.hwnd, SW_HIDE) };
+            }
+            return;
+        }
+        if !self.ov.hwnd.is_null() && unsafe { IsWindowVisible(self.ov.hwnd) } == 0 {
+            unsafe { ShowWindow(self.ov.hwnd, SW_SHOWNOACTIVATE) };
+        }
         let (fps, note) = self.fps_now();
         let (ping_t, ping_c, ping_ms, loss, name) = self.ov_ping();
 
@@ -602,16 +666,18 @@ impl App {
             if self.cfg.b("overlay_fps") {
                 parts.push("<C=4FC3F7>FPS<C> <FR>".to_string());
             }
-            match ping_ms {
-                Some(ms) => parts.push(format!("<C=9E9E9E>Ping<C> <C={:06X}>{ms:.0} ms<C>", ping_color(ms))),
-                None if ping_t == "нет пинга" => parts.push("<C=9E9E9E>Ping<C> <C=E57373>LOST<C>".into()),
-                None => parts.push("<C=9E9E9E>Ping<C> ...".into()),
-            }
-            if loss >= 5.0 {
-                parts.push(format!("<C=FF8A65>loss {loss:.0}%<C>"));
+            if self.ov_ping_on() {
+                match ping_ms {
+                    Some(ms) => parts.push(format!("<C=9E9E9E>Ping<C> <C={:06X}>{ms:.0} ms<C>", ping_color(ms))),
+                    None if ping_t == "нет пинга" => parts.push("<C=9E9E9E>Ping<C> <C=E57373>LOST<C>".into()),
+                    None => parts.push("<C=9E9E9E>Ping<C> ...".into()),
+                }
+                if loss >= 5.0 {
+                    parts.push(format!("<C=FF8A65>loss {loss:.0}%<C>"));
+                }
             }
             let mut line = parts.join("  ");
-            if name.is_ascii() && !name.is_empty() {
+            if self.ov_ping_on() && name.is_ascii() && !name.is_empty() {
                 line += &format!(" <C=757575>({name})<C>");
             }
             self.ov.rtss_on = rtss_update(&line);
@@ -619,21 +685,16 @@ impl App {
         }
 
         let mut items: Vec<(String, u32)> = Vec::new();
-        if self.cfg.b("overlay_fps") && !crate::autogame::game_in_front(self.widget) {
-            // обычные программы и рабочий стол рисуют кадр только когда что-то меняется,
-            // поэтому их «FPS» ничего не говорит — показываем частоту экрана
-            items.push(match refresh_rate() {
-                Some(hz) => (format!("{hz} Гц"), 0xbdbdbd),
-                None => ("FPS —".into(), 0xbdbdbd),
-            });
-        } else if self.cfg.b("overlay_fps") {
+        if self.cfg.b("overlay_fps") {
             items.push(match fps {
                 Some(f) => (format!("{f:.0} FPS"), fps_color(f)),
                 None if note == "админ" => ("FPS: нужен админ".into(), 0xbdbdbd),
                 None => ("FPS —".into(), 0xbdbdbd),
             });
         }
-        items.push((ping_t, ping_c));
+        if self.ov_ping_on() {
+            items.push((ping_t, ping_c));
+        }
         self.ov_render(&items);
     }
 
@@ -685,6 +746,7 @@ impl App {
             let mut runs = Vec::new();
             let mut th = 0;
             for (t, c) in items {
+                let t = crate::i18n::tr(t);
                 let wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
                 let mut sz = SIZE { cx: 0, cy: 0 };
                 GetTextExtentPoint32W(dc, wt.as_ptr(), (wt.len() - 1) as i32, &mut sz);

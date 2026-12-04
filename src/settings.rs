@@ -22,7 +22,7 @@ struct Snap {
     auto: bool,
     auto_note: String,
     ov: bool,
-    ov_fps: bool,
+    ov_mode: usize,
     ov_pos: String,
     ov_scale: f64,
     ov_keys: String,
@@ -32,6 +32,11 @@ struct Snap {
     autostart: bool,
     admin_cfg: bool,
     limit: f64,
+    multi: bool,
+    english: bool,
+    upd_on: bool,
+    custom_bg: u32,
+    custom_acc: u32,
 }
 
 fn snap() -> Option<Snap> {
@@ -58,7 +63,7 @@ fn snap() -> Option<Snap> {
             auto: a.auto_on(),
             auto_note: a.auto.note.clone(),
             ov: a.cfg.b("overlay"),
-            ov_fps: a.cfg.b("overlay_fps"),
+            ov_mode: a.ov_mode(),
             ov_pos: { let p = a.cfg.s("ov_pos"); if p.is_empty() { "tl".into() } else { p } },
             ov_scale: a.cfg.f("ov_scale").unwrap_or(1.0),
             ov_keys: overlay::keys_name(&a.ov_keys()),
@@ -68,6 +73,11 @@ fn snap() -> Option<Snap> {
             autostart: autostart_get(),
             admin_cfg: a.cfg.b("admin"),
             limit: a.cfg.f("month_limit_gb").unwrap_or(0.0),
+            multi: a.cfg.v.get("multi_monitor").and_then(|v| v.as_bool()).unwrap_or(true),
+            english: crate::i18n::english(),
+            upd_on: a.updates_on(),
+            custom_bg: a.cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32),
+            custom_acc: a.cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32),
         }
     })
 }
@@ -135,6 +145,13 @@ pub fn open(tab: usize) {
                 let mut v = s.hide_fs;
                 if u.check("Прятать виджет, когда игра на весь экран", &mut v) {
                     set("hide_fullscreen", json!(v));
+                }
+                let mut v = s.multi;
+                if u.check("Виджет на всех мониторах с панелью задач", &mut v) {
+                    with_app(|a| {
+                        a.cfg.set("multi_monitor", json!(v));
+                        a.sync_mirrors();
+                    });
                 }
                 u.gap(8.0);
                 u.text("Виджет можно двигать мышкой вдоль панели задач.", ui::DIM);
@@ -208,16 +225,16 @@ pub fn open(tab: usize) {
                         a.overlay_settings_changed(!v);
                     });
                 }
-                let mut f = s.ov_fps;
-                if u.check("Показывать FPS (нужен запуск от имени администратора)", &mut f) {
-                    with_app(|a| {
-                        a.cfg.set("overlay_fps", json!(f));
-                        a.overlay_settings_changed(true);
-                    });
-                    if f {
+                u.gap(6.0);
+                u.text("Что показывать:", ui::FG);
+                u.gap(4.0);
+                if let Some(i) = u.choice(&["Только FPS", "Только пинг", "FPS и пинг"], Some(s.ov_mode)) {
+                    with_app(|a| a.set_ov_mode(i));
+                    if i != 1 {
                         ask_admin(u.hwnd, "Счётчику FPS нужны права администратора.");
                     }
                 }
+                u.text("Для FPS нужен запуск от имени администратора.", ui::DIM);
                 u.gap(8.0);
                 u.text(&format!("Показать / скрыть в игре: {}", s.ov_keys), ui::FG);
                 u.gap(4.0);
@@ -261,13 +278,43 @@ pub fn open(tab: usize) {
             // ---------------- Оформление ----------------
             3 => {
                 u.section("Тема");
-                let labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
-                if let Some(i) = u.choice(&labels, THEMES.iter().position(|t| t.key == s.theme)) {
-                    with_app(|a| a.set_theme(THEMES[i].key));
+                let mut labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
+                labels.push("Своя");
+                let sel = if s.theme == "custom" { Some(THEMES.len()) } else { THEMES.iter().position(|t| t.key == s.theme) };
+                if let Some(i) = u.choice(&labels, sel) {
+                    with_app(|a| a.set_theme(if i < THEMES.len() { THEMES[i].key } else { "custom" }));
                 }
                 u.gap(6.0);
                 if u.button("Выбрать по текущей дате", false) {
                     with_app(|a| a.set_theme(theme::by_date(today())));
+                }
+                if s.theme == "custom" {
+                    u.gap(10.0);
+                    u.text("Свои цвета", ui::FG);
+                    u.text("Цвет фона и акцента для своей темы. Светлый фон — тёмный текст, и наоборот.", ui::DIM);
+                    u.gap(4.0);
+                    let (mut bg_click, mut acc_click) = (false, false);
+                    u.row(|u| {
+                        bg_click = u.button("Фон…", false);
+                        acc_click = u.button("Акцент…", false);
+                    });
+                    let pick = if bg_click { Some(("custom_bg", s.custom_bg)) } else if acc_click { Some(("custom_acc", s.custom_acc)) } else { None };
+                    if let Some((key, cur)) = pick {
+                        if let Some(c) = crate::transfer::pick_color(u.hwnd, cur) {
+                            with_app(|a| {
+                                a.cfg.set(key, json!(c));
+                                let (bg, acc) = (a.cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32),
+                                                 a.cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
+                                theme::set_custom(bg, acc);
+                                a.set_theme("custom");
+                            });
+                        }
+                    }
+                }
+                u.gap(12.0);
+                u.section("Язык");
+                if let Some(i) = u.choice(&["Русский", "English"], Some(s.english as usize)) {
+                    with_app(|a| a.set_language(i == 1));
                 }
                 u.gap(12.0);
                 let mut v = s.shortcut;
@@ -313,6 +360,33 @@ pub fn open(tab: usize) {
                     None => {}
                 }
                 u.text("Когда трафик за месяц подходит к лимиту, Σ на виджете становится оранжевым, а потом красным.", ui::DIM);
+                u.gap(12.0);
+                u.section("Обновления");
+                let mut v = s.upd_on;
+                if u.check("Проверять обновления на GitHub", &mut v) {
+                    set("check_updates", json!(v));
+                }
+                u.row(|u| {
+                    if u.button("Проверить сейчас", false) {
+                        with_app(|a| a.update_check_now());
+                    }
+                });
+                u.text(&format!("{} {}", crate::i18n::tr("установленная версия"), crate::update::CURRENT), ui::DIM);
+                u.gap(12.0);
+                u.section("Перенос настроек");
+                u.text("Настройки и статистика трафика сохраняются в один файл — его можно перенести на другой ПК.", ui::DIM);
+                u.gap(4.0);
+                let (mut ex, mut im) = (false, false);
+                u.row(|u| {
+                    ex = u.button("Сохранить настройки в файл…", false);
+                    im = u.button("Загрузить настройки из файла…", false);
+                });
+                if ex {
+                    crate::transfer::export(u.hwnd);
+                }
+                if im {
+                    crate::transfer::import(u.hwnd);
+                }
                 u.gap(12.0);
                 u.section("Данные");
                 u.row(|u| {

@@ -13,6 +13,11 @@ mod game;
 mod theme;
 mod menu;
 mod autogame;
+mod cs2log;
+mod i18n;
+mod apps;
+mod update;
+mod transfer;
 mod settings;
 mod banner;
 mod store;
@@ -98,6 +103,9 @@ const ID_OV_MOVE: usize = 416;
 const ID_OV_SCALE: usize = 420; // + индекс в OV_SCALES
 const ID_OV_KEYS: usize = 430;
 const ID_OV_RTSS: usize = 431;
+const ID_OV_MODE: usize = 440; // + 0 только FPS, 1 только пинг, 2 оба
+const ID_APPS: usize = 490;
+const ID_UPDATE: usize = 491;
 
 const OV_POS: [(&str, &str); 5] = [("tl", "Слева сверху"), ("tc", "По центру сверху"), ("tr", "Справа сверху"),
                                    ("bl", "Слева снизу"), ("br", "Справа снизу")];
@@ -172,6 +180,10 @@ struct App {
     netinfo: stats::NetInfo,
     ov: overlay::Overlay,
     auto: autogame::Auto,
+    /// копии виджета на панелях задач других мониторов: (панель, окно)
+    mirrors: Vec<(HWND, HWND)>,
+    apps: apps::Apps,
+    upd: update::Upd,
 }
 
 thread_local! {
@@ -209,7 +221,7 @@ impl App {
             self.line_h = tm.tmHeight;
             self.col_icon = ["↓", "↑", "●", "Σ"].iter().map(|t| text_w(dc, t)).max().unwrap_or(10);
             self.col_val = ["999.9 Кбит/с", "999 Мбит/с", "нет ответа", "999.9 ГБ", "999.9 КБ/с"]
-                .iter().map(|t| text_w(dc, t)).max().unwrap_or(60);
+                .iter().map(|t| text_w(dc, &i18n::tr(t))).max().unwrap_or(60);
             self.sym_w = 0;
             if self.theme.festive() {
                 SelectObject(dc, self.font_sym);
@@ -262,6 +274,7 @@ impl App {
                 self.pos = (r.left + cx, r.top + cy);
                 let show = if self.hidden { 0 } else { SWP_SHOWWINDOW };
                 SetWindowPos(self.widget, HWND_TOP, cx, cy, self.w, self.h, SWP_NOACTIVATE | show);
+                self.place_mirrors();
                 self.render();
                 return;
             }
@@ -341,6 +354,96 @@ impl App {
         }
     }
 
+    // ---------- второй монитор ----------
+
+    fn multi_monitor(&self) -> bool {
+        self.cfg.v.get("multi_monitor").and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    /// Раз в секунду (каждый 4-й вызов сторожа).
+    fn tick_guard(&self) -> bool {
+        thread_local!(static N: std::cell::Cell<u32> = std::cell::Cell::new(0));
+        N.with(|n| {
+            n.set(n.get().wrapping_add(1));
+            n.get() % 4 == 1
+        })
+    }
+
+    /// Панели задач на других мониторах есть — на каждой своя копия виджета (как на главной).
+    fn sync_mirrors(&mut self) {
+        unsafe {
+            let mut want: Vec<HWND> = Vec::new();
+            if self.embedded && self.multi_monitor() {
+                let class = w("Shell_SecondaryTrayWnd");
+                let mut h: HWND = std::ptr::null_mut();
+                loop {
+                    h = FindWindowExW(std::ptr::null_mut(), h, class.as_ptr(), std::ptr::null());
+                    if h.is_null() || want.len() >= 8 {
+                        break;
+                    }
+                    want.push(h);
+                }
+            }
+            let before = self.mirrors.len();
+            self.mirrors.retain(|(t, m)| {
+                let keep = want.contains(t) && IsWindow(*m) != 0 && GetParent(*m) == *t;
+                if !keep && IsWindow(*m) != 0 {
+                    DestroyWindow(*m);
+                }
+                keep
+            });
+            let mut changed = before != self.mirrors.len();
+            let inst = GetModuleHandleW(std::ptr::null());
+            for t in want {
+                if self.mirrors.iter().any(|(tt, _)| *tt == t) {
+                    continue;
+                }
+                let m = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, w("NetMeterWidget").as_ptr(), w("NetMeter").as_ptr(),
+                                        WS_CHILD | WS_CLIPSIBLINGS, 0, 0, self.w, self.h, t,
+                                        std::ptr::null_mut(), inst, std::ptr::null());
+                if !m.is_null() {
+                    self.mirrors.push((t, m));
+                    changed = true;
+                }
+            }
+            // положение (панель могла поменять размер) и «поверх соседей»
+            if changed || self.mirrors.iter().any(|(_, m)| !GetWindow(*m, GW_HWNDPREV).is_null()) {
+                self.place_mirrors();
+                if changed {
+                    self.render();
+                }
+            } else {
+                self.place_mirrors();
+            }
+        }
+    }
+
+    fn place_mirrors(&self) {
+        unsafe {
+            for (t, m) in &self.mirrors {
+                let mut c: RECT = std::mem::zeroed();
+                GetClientRect(*t, &mut c);
+                let (cw, ch) = (c.right, c.bottom);
+                let (cx, cy) = if cw >= ch {
+                    let off = self.cur_off.clamp(0, (cw - self.w).max(0));
+                    (cw - off - self.w, ((ch - self.h) / 2).max(0))
+                } else {
+                    let off = self.cur_off.clamp(0, (ch - self.h - self.s(8.0)).max(0));
+                    (((cw - self.w) / 2).max(0), ch - self.h - self.s(8.0) - off)
+                };
+                let mut wr: RECT = std::mem::zeroed();
+                GetWindowRect(*m, &mut wr);
+                let mut p = POINT { x: wr.left, y: wr.top };
+                ScreenToClient(*t, &mut p);
+                let show = if self.hidden { 0 } else { SWP_SHOWWINDOW };
+                if p.x != cx || p.y != cy || wr.right - wr.left != self.w || !GetWindow(*m, GW_HWNDPREV).is_null()
+                    || (IsWindowVisible(*m) == 0 && !self.hidden) {
+                    SetWindowPos(*m, HWND_TOP, cx, cy, self.w, self.h, SWP_NOACTIVATE | show);
+                }
+            }
+        }
+    }
+
     // ---------- рисование ----------
 
     fn texts(&self) -> Vec<(String, Rgb, bool)> {
@@ -351,7 +454,7 @@ impl App {
         }
         let bits = self.cfg.b("bits");
         let p = self.ping.lock().unwrap();
-        let off = self.cfg.offset_for(&p.target, p.is_region(&p.target));
+        let off = self.target_offset(&p.target, p.is_region(&p.target));
         let (ping_txt, ping_col) = match p.status {
             Status::Wait => ("…".to_string(), pal.dim),
             Status::Lost => ("нет ответа".to_string(), C_BAD),
@@ -422,6 +525,7 @@ impl App {
                 let row = (i / 4) as i32;
                 let c = i % 4;
                 SelectObject(dc, if *bold { self.font_b } else { self.font });
+                let t = &*i18n::tr(t);
                 let tw = text_w(dc, t);
                 // значки (чётные колонки) — по правому краю своей колонки
                 let x = if c % 2 == 0 { cols[c] + self.col_icon - tw } else { cols[c] };
@@ -470,6 +574,9 @@ impl App {
             // встроенный виджет двигаем через SetWindowPos (координаты панели), здесь — только картинка
             let ok = UpdateLayeredWindow(self.widget, screen, if self.embedded { std::ptr::null() } else { &pt },
                                          &size, dc, &src, 0, &blend, ULW_ALPHA);
+            for (_, m) in &self.mirrors {
+                UpdateLayeredWindow(*m, screen, std::ptr::null(), &size, dc, &src, 0, &blend, ULW_ALPHA);
+            }
             if ok == 0 && self.embedded && !self.widget.is_null() {
                 // старая Windows без прозрачных дочерних окон — запасной вариант
                 log(&format!("прозрачный виджет внутри панели не поддерживается: {}", GetLastError()));
@@ -511,6 +618,8 @@ impl App {
             self.usage.save();
         }
         self.auto_tick();
+        self.apps_tick();
+        self.update_tick();
         self.render();
     }
 
@@ -541,11 +650,20 @@ impl App {
             let fs = self.cfg.b("hide_fullscreen") && fullscreen_app_active(self.widget);
             if fs && !self.hidden {
                 ShowWindow(self.widget, SW_HIDE);
+                for (_, m) in &self.mirrors {
+                    ShowWindow(*m, SW_HIDE);
+                }
                 self.hidden = true;
             } else if !fs && self.hidden {
                 self.hidden = false;
                 ShowWindow(self.widget, SW_SHOWNOACTIVATE);
+                for (_, m) in &self.mirrors {
+                    ShowWindow(*m, SW_SHOWNOACTIVATE);
+                }
                 self.place();
+            }
+            if self.tick_guard() {
+                self.sync_mirrors();
             }
             if self.hidden || self.drag.is_some() {
                 return;
@@ -583,6 +701,7 @@ impl App {
     fn set_theme(&mut self, key: &str) {
         self.cfg.set("theme", json!(key));
         self.theme = theme::get(key);
+        theme::set_light(theme::is_light(self.theme.bg));
         ui::set_palette(self.theme.bg, self.theme.card, self.theme.btn, self.theme.icon);
         self.make_fonts();
         self.place();
@@ -590,6 +709,17 @@ impl App {
         if let Some(s) = self.stats.as_ref() {
             // окно статистики переоткрываем в новой теме
             unsafe { PostMessageW(s.hwnd, WM_CLOSE, 0, 0) };
+            self.post_form(ID_STATS);
+        }
+    }
+
+    fn set_language(&mut self, en: bool) {
+        self.cfg.set("lang", json!(if en { "en" } else { "ru" }));
+        i18n::set_english(en);
+        self.make_fonts();
+        self.place();
+        if let Some(st) = self.stats.as_ref() {
+            unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
             self.post_form(ID_STATS);
         }
     }
@@ -631,7 +761,12 @@ impl App {
 
         let m = menu::create();
         menu::banner(m);
+        if let Some(tag) = self.update_available() {
+            menu::item(m, ID_UPDATE, &format!("⬆ {} {tag}", i18n::tr("Обновить NetMeter до")), false);
+            menu::sep(m);
+        }
         menu::item(m, ID_STATS, "Статистика и графики", false);
+        menu::item(m, ID_APPS, "Трафик по программам", false);
         menu::item(m, ID_SPEEDTEST, "Тест скорости", false);
         menu::sep(m);
 
@@ -669,7 +804,10 @@ impl App {
         let ovm = menu::create();
         menu::item(ovm, ID_OV_ON, &format!("Показывать   ({} — показать / скрыть)", overlay::keys_name(&self.ov_keys())),
                    self.cfg.b("overlay"));
-        menu::item(ovm, ID_OV_FPS, "Показывать FPS", self.cfg.b("overlay_fps"));
+        let mode = self.ov_mode();
+        for (i, l) in ["Только FPS", "Только пинг", "FPS и пинг"].iter().enumerate() {
+            menu::item(ovm, ID_OV_MODE + i, l, mode == i);
+        }
         menu::sep(ovm);
         let pm = menu::create();
         let pos = self.cfg.s("ov_pos");
@@ -696,6 +834,8 @@ impl App {
         menu::item(tl, ID_T_IP, "Скопировать внешний IP", false);
         menu::item(tl, ID_T_NETSET, "Параметры сети Windows", false);
         menu::item(tl, ID_T_NCPA, "Сетевые подключения", false);
+        menu::sep(tl);
+        menu::item(tl, ID_UPDATE, "Проверить обновления", false);
         menu::submenu(m, tl, "Инструменты");
         menu::sep(m);
         menu::item(m, ID_EXIT, "Выход", false);
@@ -765,6 +905,7 @@ impl App {
                 self.cfg.set(key, json!(v));
                 self.overlay_settings_changed(was);
             }
+            _ if (ID_OV_MODE..ID_OV_MODE + 3).contains(&id) => self.set_ov_mode(id - ID_OV_MODE),
             ID_OV_MOVE => self.ov_move_mode(),
             ID_SETTINGS | ID_SETTINGS_OV => self.post_form(id),
             ID_WIDGET_PING => {
@@ -855,6 +996,8 @@ impl App {
                 self.cfg.set("offset_right", Value::Null);
                 self.place();
             }
+            ID_APPS => apps::open_window(),
+            ID_UPDATE => self.update_check_now(),
             ID_EXIT => unsafe {
                 self.usage.save();
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
@@ -866,11 +1009,11 @@ impl App {
 
     // ---------- мышь: тянуть вдоль панели, ПКМ — меню ----------
 
-    fn mouse_down(&mut self) {
+    fn mouse_down(&mut self, hwnd: HWND) {
         let (x, y) = cursor();
         let vertical = self.edge == "left" || self.edge == "right";
         self.drag = Some(Drag { start: if vertical { y } else { x }, off0: self.cur_off, moved: false });
-        unsafe { SetCapture(self.widget) };
+        unsafe { SetCapture(hwnd) };
     }
 
     fn mouse_move(&mut self) {
@@ -1037,7 +1180,7 @@ thread_local!(static TASKBAR_CREATED: std::cell::Cell<u32> = std::cell::Cell::ne
 /// программа при этом не закрывается, «сторож» создаст виджет заново.
 unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_LBUTTONDOWN => { with_app(|a| a.mouse_down()); 0 }
+        WM_LBUTTONDOWN => { with_app(|a| a.mouse_down(hwnd)); 0 }
         WM_MOUSEMOVE => { with_app(|a| a.mouse_move()); 0 }
         WM_LBUTTONUP => { with_app(|a| a.mouse_up()); 0 }
         WM_RBUTTONUP => {
@@ -1093,7 +1236,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // выключение / перезагрузка Windows — сохранить статистику
         WM_QUERYENDSESSION | WM_ENDSESSION => {
-            with_app(|a| a.usage.save());
+            with_app(|a| {
+                a.usage.save();
+                a.apps_save();
+            });
             1
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -1109,6 +1255,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     unsafe { DestroyWindow(a.widget) };
                 }
                 a.usage.save();
+                a.apps_save();
+                apps::stop();
+                for (_, m) in a.mirrors.drain(..) {
+                    unsafe { DestroyWindow(m) };
+                }
                 a.overlay_hide();
                 a.ov.fps.stop();
                 unsafe {
@@ -1228,12 +1379,22 @@ fn main() {
             cfg.set("widget_ping", json!(false));
             cfg.set("v2_first_run_done", json!(true));
         }
+        // поправки пинга, подогнанные под старый способ замера (1 пакет раз в 2 с), теперь неточные —
+        // один раз сбрасываем к стандартной
+        if !cfg.b("offsets_v2") {
+            cfg.set("ping_offsets", json!({}));
+            cfg.set("ping_offset", json!(0));
+            cfg.set("offsets_v2", json!(true));
+        }
         let ov_on = cfg.b("overlay");
         // тема: при первом запуске — по дате, дальше — выбранная
         if cfg.s("theme").is_empty() {
             cfg.set("theme", json!(theme::by_date(today())));
         }
+        i18n::init(&cfg.s("lang"));
+        theme::set_custom(cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32), cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
         let theme_now = theme::get(&cfg.s("theme"));
+        theme::set_light(theme::is_light(theme_now.bg));
         ui::set_palette(theme_now.bg, theme_now.card, theme_now.btn, theme_now.icon);
         let target = { let t = cfg.s("target"); if t.is_empty() { "sto".to_string() } else { t } };
         let mut app = App {
@@ -1276,6 +1437,9 @@ fn main() {
             netinfo: stats::NetInfo::default(),
             ov: overlay::Overlay::new(ov_on),
             auto: autogame::Auto::default(),
+            mirrors: Vec::new(),
+            apps: apps::Apps::default(),
+            upd: Default::default(),
         };
         app.make_fonts();
         app.update_shortcut(false);
@@ -1285,7 +1449,7 @@ fn main() {
 
         SetTimer(hwnd, TIMER_TICK, 1000, None);
         SetTimer(hwnd, TIMER_GUARD, 250, None);
-        SetTimer(hwnd, TIMER_OVERLAY, 500, None);
+        SetTimer(hwnd, TIMER_OVERLAY, 250, None); // оверлей — 4 раза в секунду
         SetTimer(hwnd, TIMER_HOTKEY, 40, None);
         if let Some(t) = args.iter().find_map(|a| a.strip_prefix("--open=")) {
             let id = match t { "settings" => ID_SETTINGS, "stats" => ID_STATS, "find" => ID_FINDGAME, _ => 0 };

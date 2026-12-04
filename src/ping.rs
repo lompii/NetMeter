@@ -38,6 +38,10 @@ pub struct PingState {
     pub hist: VecDeque<Option<f64>>,
     /// для графика в окне статистики: 150 замеров × 2 с = 5 минут
     pub graph: VecDeque<Option<f64>>,
+    /// (отправлено, потеряно) пакетов за каждый замер — для честного % потерь
+    pub probes: VecDeque<(u32, u32)>,
+    /// плавное среднее (как сглаживает табло CS2)
+    pub ema: Option<f64>,
     pub loss: f64,
     pub fails: u32,
     pub status: Status,
@@ -55,6 +59,8 @@ impl PingState {
         self.ms = None;
         self.hist.clear();
         self.graph.clear();
+        self.probes.clear();
+        self.ema = None;
         self.loss = 0.0;
         self.fails = 0;
         self.status = Status::Wait;
@@ -114,16 +120,17 @@ fn targets(pops: &Value, t: &str) -> Vec<Ipv4Addr> {
 
 pub fn start(target: String) -> Shared {
     let st = Arc::new(Mutex::new(PingState {
-        target, pops: load_sdr(false), ms: None, hist: VecDeque::new(), graph: VecDeque::new(), loss: 0.0, fails: 0,
+        target, pops: load_sdr(false), ms: None, hist: VecDeque::new(), graph: VecDeque::new(), probes: VecDeque::new(), ema: None, loss: 0.0, fails: 0,
         status: Status::Wait, method: String::new(), regions: HashMap::new(),
     }));
 
-    // --- основной пинг каждые 2 секунды ---
+    // --- основной пинг: раз в секунду по 3 пакета, берём самый быстрый ---
     let s1 = st.clone();
     std::thread::spawn(move || {
         let pinger = Pinger::new();
         let mut refreshed = false;
         loop {
+            let round = std::time::Instant::now();
             let (t, pops) = {
                 let g = s1.lock().unwrap();
                 (g.target.clone(), g.pops.clone())
@@ -138,8 +145,22 @@ pub fn start(target: String) -> Shared {
             let port = split_addr(&t).1;
             let mut best: Option<f64> = None;
             let mut method = String::from("ICMP");
+            let (mut sent, mut lost) = (0u32, 0u32);
             for ip in &ips {
-                let mut ms = pinger.icmp(*ip, 1000);
+                // 3 пакета подряд: случайная задержка в сети (Wi-Fi, загрузка) попадает в один,
+                // а самый быстрый показывает настоящий пинг
+                let mut ms: Option<f64> = None;
+                for k in 0..3 {
+                    let r = pinger.icmp(*ip, if k == 0 { 1000 } else { 600 });
+                    sent += 1;
+                    match r {
+                        Some(v) => ms = Some(ms.map_or(v, |m: f64| m.min(v))),
+                        None => lost += 1,
+                    }
+                    if k == 0 && r.is_none() {
+                        break; // на ICMP не отвечает — дальше пробуем порт игры
+                    }
+                }
                 if ms.is_none() {
                     if let Some(p) = port {
                         // игровые серверы часто не отвечают на обычный пинг
@@ -169,18 +190,39 @@ pub fn start(target: String) -> Shared {
                         g.hist.pop_front();
                     }
                     g.graph.push_back(best);
-                    while g.graph.len() > 150 {
+                    while g.graph.len() > 300 {
                         g.graph.pop_front();
                     }
-                    let lost = g.hist.iter().filter(|x| x.is_none()).count();
-                    g.loss = 100.0 * lost as f64 / g.hist.len() as f64;
+                    // если ответил хоть один пакет — потерянные в этом замере считаем потерями
+                    let lost_now = if best.is_some() { lost } else { sent.max(1) };
+                    g.probes.push_back((sent.max(1), lost_now.min(sent.max(1))));
+                    while g.probes.len() > 30 {
+                        g.probes.pop_front();
+                    }
+                    let (s_all, l_all) = g.probes.iter().fold((0u32, 0u32), |a, p| (a.0 + p.0, a.1 + p.1));
+                    g.loss = 100.0 * l_all as f64 / s_all.max(1) as f64;
                 }
                 match best {
                     Some(_) => {
                         g.fails = 0;
-                        let mut ok: Vec<f64> = g.hist.iter().rev().take(5).filter_map(|x| *x).collect();
+                        // 1) медиана последних 9 замеров убирает одиночные скачки,
+                        // 2) плавное среднее (~10 с) — как сглаживает табло в игре,
+                        // 3) цифра меняется, только если пинг сдвинулся больше чем на 1 мс — не дёргается ±1
+                        let mut ok: Vec<f64> = g.hist.iter().rev().take(9).filter_map(|x| *x).collect();
                         ok.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        g.ms = ok.get(ok.len() / 2).copied();
+                        if let Some(med) = ok.get(ok.len() / 2).copied() {
+                            let e = match g.ema {
+                                // большой скачок (сменился сервер, реальные лаги) — догоняем быстрее
+                                Some(e) if (med - e).abs() > 25.0 => e + (med - e) * 0.5,
+                                Some(e) => e + (med - e) * 0.07,
+                                None => med,
+                            };
+                            g.ema = Some(e);
+                            let shown = g.ms.unwrap_or(e);
+                            if g.ms.is_none() || (e - shown).abs() >= 1.5 {
+                                g.ms = Some(e.round());
+                            }
+                        }
                         g.method = method;
                     }
                     None => {
@@ -190,7 +232,7 @@ pub fn start(target: String) -> Shared {
                 }
                 g.status = if ips.is_empty() {
                     Status::Wait
-                } else if g.fails >= 3 {
+                } else if g.fails >= 5 {
                     Status::Lost
                 } else if g.ms.is_some() {
                     Status::Ok
@@ -198,7 +240,7 @@ pub fn start(target: String) -> Shared {
                     Status::Wait
                 };
             }
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1000).saturating_sub(round.elapsed()).max(Duration::from_millis(200)));
         }
     });
 

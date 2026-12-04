@@ -65,15 +65,26 @@ impl Config {
         self.v.insert(k.to_string(), val);
         self.save();
     }
-    /// Поправка к пингу для региона CS2 (подгонка под игру).
+    /// Стандартная поправка для серверов CS2, если пользователь не подгонял регион сам.
+pub const CS2_DEFAULT_OFFSET: f64 = 12.0;
+
+/// Поправка к пингу для региона CS2 (подгонка под игру).
     pub fn offset_for(&self, code: &str, is_region: bool) -> f64 {
         if !is_region {
             return 0.0;
         }
         if let Some(o) = self.v.get("ping_offsets").and_then(|m| m.get(code)).and_then(|x| x.as_f64()) {
-            return o;
+            return o; // подогнано вручную
         }
-        self.f("ping_offset").unwrap_or(0.0)
+        if let Some(o) = self.v.get("auto_offsets").and_then(|m| m.get(code)).and_then(|x| x.as_f64()) {
+            return o; // автокалибровка по логу CS2
+        }
+        match self.f("ping_offset") {
+            Some(o) if o != 0.0 => o,
+            // по умолчанию: табло CS2 показывает примерно на 12 мс больше чистого пинга до релея Valve
+            // (обработка тиков сервера и сеть Valve) — так цифры совпадают с игрой без настройки
+            _ => Self::CS2_DEFAULT_OFFSET,
+        }
     }
     /// Свои адреса: [(название, адрес)].
     pub fn custom_targets(&self) -> Vec<(String, String)> {

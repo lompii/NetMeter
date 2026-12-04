@@ -2,3 +2,4 @@ target/
 dist/
 payload/NetMeter.exe
 payload/PresentMon.exe
+res/_gen_*

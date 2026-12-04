@@ -123,21 +123,21 @@ pub fn create() -> HMENU {
 }
 
 pub fn item(m: HMENU, id: usize, text: &str, checked: bool) {
-    let n = push(Item { text: text.into(), kind: Kind::Item, checked, sub: false, disabled: false });
+    let n = push(Item { text: crate::i18n::tr(text).into_owned(), kind: Kind::Item, checked, sub: false, disabled: false });
     unsafe {
         AppendMenuW(m, MF_OWNERDRAW | if checked { MF_CHECKED } else { 0 }, id, n as *const u16);
     }
 }
 
 pub fn disabled(m: HMENU, text: &str) {
-    let n = push(Item { text: text.into(), kind: Kind::Item, checked: false, sub: false, disabled: true });
+    let n = push(Item { text: crate::i18n::tr(text).into_owned(), kind: Kind::Item, checked: false, sub: false, disabled: true });
     unsafe {
         AppendMenuW(m, MF_OWNERDRAW | MF_GRAYED, 0, n as *const u16);
     }
 }
 
 pub fn submenu(m: HMENU, sub: HMENU, text: &str) {
-    let n = push(Item { text: text.into(), kind: Kind::Item, checked: false, sub: true, disabled: false });
+    let n = push(Item { text: crate::i18n::tr(text).into_owned(), kind: Kind::Item, checked: false, sub: true, disabled: false });
     unsafe {
         AppendMenuW(m, MF_OWNERDRAW | MF_POPUP, sub as usize, n as *const u16);
     }
@@ -152,7 +152,7 @@ pub fn sep(m: HMENU) {
 
 /// Шапка темы (только в праздничных темах).
 pub fn banner(m: HMENU) {
-    let festive = ST.with(|s| s.borrow().as_ref().map_or(false, |st| st.key != "classic"));
+    let festive = ST.with(|s| s.borrow().as_ref().map_or(false, |st| matches!(st.key, "ny" | "winter" | "spring" | "summer" | "autumn")));
     if !festive {
         return;
     }

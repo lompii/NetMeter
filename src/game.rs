@@ -451,7 +451,7 @@ pub fn open_calibrate() {
                 for i in 0..vals.len() {
                     u.set_edit(10 + i as u32, "");
                 }
-                info = "Поправки сброшены.".into();
+                info = "Поправки сброшены — снова стандартные (+12 мс к пингу до релея).".into();
             }
         });
         keep

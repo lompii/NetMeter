@@ -68,6 +68,10 @@ fn civil_from_days(z: i64) -> Date {
     Date { y, m, d }
 }
 
+pub fn add_days_pub(d: Date, n: i64) -> Date {
+    add_days(d, n)
+}
+
 fn add_days(d: Date, n: i64) -> Date {
     civil_from_days(days_from_civil(d.y, d.m, d.d) + n)
 }
@@ -89,6 +93,7 @@ pub enum Hit {
     CloseApp,
     ResetStats,
     FlushDns,
+    Apps,
 }
 
 pub struct StatsWin {
@@ -175,6 +180,7 @@ impl<'a> Pen<'a> {
         }
     }
     fn tw(&self, f: F, t: &str) -> i32 {
+        let t = &*crate::i18n::tr(t);
         unsafe {
             SelectObject(self.dc, self.f(f));
             let wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
@@ -185,10 +191,11 @@ impl<'a> Pen<'a> {
     }
     /// Текст: align 0 — слева от x, 1 — справа до x, 2 — по центру x. Возвращает ширину.
     fn text(&self, x: i32, y: i32, t: &str, f: F, col: u32, align: u8) -> i32 {
+        let t = &*crate::i18n::tr(t);
         unsafe {
             let tw = self.tw(f, t);
             let x = match align { 1 => x - tw, 2 => x - tw / 2, _ => x };
-            SetTextColor(self.dc, cref(col));
+            SetTextColor(self.dc, cref(crate::theme::fix(col)));
             let wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
             TextOutW(self.dc, x, y, wt.as_ptr(), (wt.len() - 1) as i32);
             tw
@@ -199,9 +206,10 @@ impl<'a> Pen<'a> {
         if maxw <= 0 || t.is_empty() {
             return;
         }
+        let t = &*crate::i18n::tr(t);
         unsafe {
             SelectObject(self.dc, self.f(f));
-            SetTextColor(self.dc, cref(col));
+            SetTextColor(self.dc, cref(crate::theme::fix(col)));
             let mut wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
             let mut rc = RECT { left: x, top: y, right: x + maxw, bottom: y + 400 };
             DrawTextW(self.dc, wt.as_mut_ptr(), (wt.len() - 1) as i32, &mut rc,
@@ -211,7 +219,7 @@ impl<'a> Pen<'a> {
 
     fn fill(&self, l: i32, t: i32, r: i32, b: i32, col: u32) {
         unsafe {
-            let br = CreateSolidBrush(cref(col));
+            let br = CreateSolidBrush(cref(crate::theme::fix(col)));
             let rc = RECT { left: l, top: t, right: r, bottom: b };
             FillRect(self.dc, &rc, br);
             DeleteObject(br);
@@ -239,7 +247,7 @@ impl Gfx {
         }
         unsafe {
             let mut pen = std::ptr::null_mut();
-            gp::GdipCreatePen1(argb(col), width, gp::UnitPixel, &mut pen);
+            gp::GdipCreatePen1(argb(crate::theme::fix(col)), width, gp::UnitPixel, &mut pen);
             gp::GdipSetPenLineJoin(pen, gp::LineJoinRound);
             gp::GdipDrawLines(self.0, pen, pts.as_ptr(), pts.len() as i32);
             gp::GdipDeletePen(pen);
@@ -251,7 +259,7 @@ impl Gfx {
         }
         unsafe {
             let mut br = std::ptr::null_mut();
-            gp::GdipCreateSolidFill(argb(col), &mut br);
+            gp::GdipCreateSolidFill(argb(crate::theme::fix(col)), &mut br);
             gp::GdipFillPolygon(self.0, br as *mut gp::GpBrush, pts.as_ptr(), pts.len() as i32, gp::FillModeAlternate);
             gp::GdipDeleteBrush(br as *mut gp::GpBrush);
         }
@@ -336,14 +344,14 @@ impl App {
             let x = (right - ww).max(wa.left).min(wa.right - ww).max(wa.left);
             let y = (self.pos.1 - wh - self.s(40.0)).max(wa.top).min(wa.bottom - wh).max(wa.top);
 
-            let hwnd = CreateWindowExW(0, class.as_ptr(), w("NetMeter — статистика").as_ptr(), style,
+            let hwnd = CreateWindowExW(0, class.as_ptr(), w(&crate::i18n::tr("NetMeter — статистика")).as_ptr(), style,
                                        x, y, ww, wh, std::ptr::null_mut(), std::ptr::null_mut(), inst,
                                        std::ptr::null());
             if hwnd.is_null() {
                 log("stats: CreateWindowExW failed");
                 return;
             }
-            let dark: BOOL = 1;
+            let dark: BOOL = (!crate::theme::light()) as BOOL;
             DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4); // тёмный заголовок
             crate::ui::set_icon(hwnd, self.theme.icon);
             let banner = if self.theme.festive() {
@@ -526,7 +534,7 @@ impl App {
         let ps = self.ping.lock().unwrap();
         let target = ps.target.clone();
         let is_reg = ps.is_region(&target);
-        let po = self.cfg.offset_for(&target, is_reg);
+        let po = self.target_offset(&target, is_reg);
         let customs = self.cfg.custom_targets();
         let auto = self.auto_label();
         let mut name = auto.clone().map(|l| format!("авто · {l}"))
@@ -571,7 +579,7 @@ impl App {
         let gy = cy + m.big.max(2 * m.lh) + s(6.0);
         grid(x0, gy, m.gh);
         {
-            let n = 150usize;
+            let n = 300usize; // 5 минут по 1 замеру в секунду
             let data: Vec<Option<f64>> = ps.graph.iter().map(|v| v.map(|x| x + po)).collect();
             let vmax = if vals.is_empty() { 100.0 } else { nice_max(vals.iter().cloned().fold(0.0, f64::max) * 1.15) };
             let step = m.gw as f64 / (n - 1) as f64;
@@ -673,6 +681,14 @@ impl App {
         let mut y = m.ban + m.pad;
         let x0 = xr + m.cpx;
         let cy = card(xr, y, m.traf_h, "Трафик");
+        {
+            // ссылка «по программам →» справа в заголовке карточки
+            let lt = "по программам →";
+            let lw = p.tw(F::Norm, lt);
+            let (lx, ly) = (xr + col_w - m.cpx - lw, y + m.cpy);
+            p.text(lx, ly, lt, F::Norm, C_DOWN, 0);
+            hits.push((RECT { left: lx - s(4.0), top: ly, right: lx + lw + s(4.0), bottom: ly + m.lh }, Hit::Apps));
+        }
         let colx = [x0, x0 + s(110.0) + s(90.0), x0 + s(110.0) + s(180.0) + s(8.0), x0 + s(110.0) + s(270.0) + s(16.0)];
         let rh = m.lh + s(3.0);
         for (i, h) in ["↓ Загружено", "↑ Отдано", "Всего"].iter().enumerate() {
@@ -769,7 +785,7 @@ impl App {
         let btw = p.tw(F::Bold, bt) + s(24.0);
         let bty = ry + (row_h - m.btn) / 2;
         p.fill(x0, bty, x0 + btw, bty + m.btn, if st.running { C_BTN_GREEN_OFF } else { C_BTN_GREEN });
-        p.text(x0 + btw / 2, bty + (m.btn - m.lhb) / 2, bt, F::Bold, if st.running { DIM } else { 0xffffff }, 2);
+        p.text(x0 + btw / 2, bty + (m.btn - m.lhb) / 2, bt, F::Bold, if st.running { DIM } else { 0xfffffe }, 2);
         if !st.running {
             hits.push((RECT { left: x0, top: bty, right: x0 + btw, bottom: bty + m.btn }, Hit::SpeedTest));
         }
@@ -888,6 +904,7 @@ fn on_click(hwnd: HWND, hit: Hit) {
         Hit::Region(code) => {
             with_app(|a| a.set_target(&code));
         }
+        Hit::Apps => crate::apps::open_window(),
         Hit::Limit => {
             let cur = with_app(|a| a.cfg.f("month_limit_gb").unwrap_or(0.0)).unwrap_or(0.0);
             if let Some(v) = limit_menu(hwnd, cur) {

@@ -22,6 +22,8 @@ pub const ACCENT: u32 = 0x4fc3f7;
 pub const GREEN: u32 = 0x2e7d32;
 pub const BAD: u32 = 0xe57373;
 pub const GOOD: u32 = 0x81c784;
+/// белый текст на зелёной/цветной кнопке — не подменяется на светлой теме
+pub const ON_ACC: u32 = 0xfffffe;
 
 pub fn cref(c: u32) -> COLORREF {
     ((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff)
@@ -130,12 +132,12 @@ pub fn open(title: &str, width: f64, tick_ms: u32, ui: UiFn) -> HWND {
         let sc = scale();
         let cw = (width * sc) as i32;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), w(title).as_ptr(), style,
+        let hwnd = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), w(&crate::i18n::tr(title)).as_ptr(), style,
                                    0, 0, cw, 100, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {
             return hwnd;
         }
-        let dark: BOOL = 1;
+        let dark: BOOL = (!crate::theme::light()) as BOOL;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4);
         set_icon(hwnd, PAL.with(|p| p.get().3));
         let fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
@@ -282,7 +284,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetTextColor(dc, cref(FG));
+            SetTextColor(dc, cref(crate::theme::fix(FG)));
             SetBkColor(dc, cref(btn()));
             EDIT_BRUSH.with(|b| {
                 let mut b = b.borrow_mut();
@@ -360,13 +362,14 @@ impl Ui {
 
     pub fn fill(&self, l: i32, t: i32, r: i32, b: i32, col: u32) {
         unsafe {
-            let br = CreateSolidBrush(cref(col));
+            let br = CreateSolidBrush(cref(crate::theme::fix(col)));
             FillRect(self.dc, &RECT { left: l, top: t, right: r, bottom: b }, br);
             DeleteObject(br);
         }
     }
 
     fn measure(&self, t: &str, f: Font) -> (i32, i32) {
+        let t = &*crate::i18n::tr(t);
         unsafe {
             SelectObject(self.dc, self.font(f));
             let wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
@@ -379,9 +382,10 @@ impl Ui {
     }
 
     fn draw(&self, x: i32, y: i32, t: &str, f: Font, col: u32) {
+        let t = &*crate::i18n::tr(t);
         unsafe {
             SelectObject(self.dc, self.font(f));
-            SetTextColor(self.dc, cref(col));
+            SetTextColor(self.dc, cref(crate::theme::fix(col)));
             let wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
             TextOutW(self.dc, x, y, wt.as_ptr(), (wt.len() - 1) as i32);
         }
@@ -433,9 +437,10 @@ impl Ui {
             self.draw(x, y, t, f, col);
             return;
         }
+        let t = &*crate::i18n::tr(t);
         unsafe {
             SelectObject(self.dc, self.font(f));
-            SetTextColor(self.dc, cref(col));
+            SetTextColor(self.dc, cref(crate::theme::fix(col)));
             let mut wt: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
             let mut rc = RECT { left: self.x, top: self.y, right: self.x + self.width, bottom: self.y + 10000 };
             DrawTextW(self.dc, wt.as_mut_ptr(), (wt.len() - 1) as i32, &mut rc, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
@@ -485,7 +490,7 @@ impl Ui {
             let (x, y) = self.place(bw, bh);
             let on = sel == Some(i);
             self.fill(x, y, x + bw, y + bh, if on { GREEN } else { btn() });
-            self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, o, Font::Norm, if on { 0xffffff } else { FG });
+            self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, o, Font::Norm, if on { ON_ACC } else { FG });
             if self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh }) {
                 hit = Some(i);
             }
@@ -536,7 +541,7 @@ impl Ui {
         let (bw, bh) = (tw + self.s(24.0), th + self.s(8.0));
         let (x, y) = self.place(bw, bh);
         self.fill(x, y, x + bw, y + bh, if primary { GREEN } else { btn() });
-        self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, label, Font::Bold, 0xffffff);
+        self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, label, Font::Bold, if primary { ON_ACC } else { FG });
         self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh })
     }
 
@@ -586,7 +591,7 @@ impl Ui {
         self.fill(bx, by, bx + b, by + b, if *on { GREEN } else { btn() });
         if *on {
             let (cw, chh) = self.measure("✓", Font::Bold);
-            self.draw(bx + (b - cw) / 2, by + (b - chh) / 2, "✓", Font::Bold, 0xffffff);
+            self.draw(bx + (b - cw) / 2, by + (b - chh) / 2, "✓", Font::Bold, ON_ACC);
         }
         self.draw(bx + b + self.s(10.0), y + (h - th) / 2, label, Font::Norm, FG);
         let hit = self.clicked(RECT { left: x, top: y, right: x + self.width, bottom: y + h });
@@ -658,5 +663,6 @@ fn w_static(s: &str) -> *const u16 {
 }
 
 pub fn msg(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> i32 {
+    let text = &*crate::i18n::tr(text);
     unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("NetMeter").as_ptr(), flags | MB_SETFOREGROUND) }
 }

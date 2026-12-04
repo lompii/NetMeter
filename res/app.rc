@@ -7,8 +7,8 @@
 105 ICON "autumn.ico"
 106 ICON "classic.ico"
 1 VERSIONINFO
-FILEVERSION 1,3,0,0
-PRODUCTVERSION 1,3,0,0
+FILEVERSION @VERC@
+PRODUCTVERSION @VERC@
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -16,11 +16,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "lompii"
       VALUE "FileDescription", "NetMeter - скорость сети, пинг и трафик"
-      VALUE "FileVersion", "1.3.0"
+      VALUE "FileVersion", "@VER@"
       VALUE "InternalName", "NetMeter"
       VALUE "OriginalFilename", "NetMeter.exe"
       VALUE "ProductName", "NetMeter"
-      VALUE "ProductVersion", "1.3.0"
+      VALUE "ProductVersion", "@VER@"
     END
   END
   BLOCK "VarFileInfo"

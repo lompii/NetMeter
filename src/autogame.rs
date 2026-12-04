@@ -51,6 +51,15 @@ pub struct Active {
     pids: Vec<u32>,
     since: Instant,
     ok_seen: bool,
+    /// регион Valve, если сервер — релей CS2/Dota (для поправки под пинг в игре)
+    pub pop: Option<String>,
+    /// маршрут взят из console.log CS2 (точный)
+    pub from_log: bool,
+    /// участок релей → игровой сервер по сети Valve, мс (из лога CS2)
+    pub back: f64,
+    /// пинг до релея по замеру Steam в момент подключения — для автокалибровки
+    steam_front: Option<f64>,
+    calibrated: bool,
 }
 
 #[derive(Default)]
@@ -63,12 +72,26 @@ pub struct Auto {
     /// вручную выбран другой адрес — пока эта игра запущена, автопинг её не трогает
     suppressed: Option<String>,
     pub note: String,
+    log: crate::cs2log::Cs2Log,
 }
 
 /// Сейчас на переднем плане игра? (известная или развёрнутая на весь экран, но не браузер/плеер)
 pub fn game_in_front(own: windows_sys::Win32::Foundation::HWND) -> bool {
-    foreground().map_or(false, |(_, exe)| {
-        KNOWN.contains(&exe.as_str()) || (!NOT_GAMES.contains(&exe.as_str()) && crate::fullscreen_app_active(own))
+    foreground().map_or(false, |(pid, exe)| {
+        if KNOWN.contains(&exe.as_str()) {
+            return true;
+        }
+        if NOT_GAMES.contains(&exe.as_str()) {
+            return false;
+        }
+        // установлена через Steam / Epic / другой игровой лаунчер — тоже игра, даже в окне
+        let in_game_dir = crate::util::process_path(pid).map_or(false, |p| {
+            let p = p.to_string_lossy().to_lowercase();
+            ["\\steamapps\\common\\", "\\epic games\\", "\\riot games\\", "\\gog galaxy\\games\\",
+             "\\ubisoft game launcher\\games\\", "\\ea games\\", "\\battle.net\\", "\\games\\"]
+                .iter().any(|d| p.contains(d))
+        });
+        in_game_dir || crate::fullscreen_app_active(own)
     })
 }
 
@@ -129,7 +152,22 @@ impl App {
 
     /// Подпись цели пинга, если сейчас работает автопинг: «CS2 · 155.133.226.70:27015».
     pub fn auto_label(&self) -> Option<String> {
-        self.auto.active.as_ref().map(|a| format!("{} · {}", game_label(&a.exe), a.addr))
+        self.auto.active.as_ref().map(|a| match a.pop.as_deref().and_then(crate::ping::region_name) {
+            Some(r) if a.back >= 1.0 => format!("{} · релей {r} + {:.0} мс до сервера", game_label(&a.exe), a.back),
+            Some(r) => format!("{} · {r} (релей {})", game_label(&a.exe), a.addr),
+            None => format!("{} · {}", game_label(&a.exe), a.addr),
+        })
+    }
+
+    /// Поправка пинга для текущей цели. Если автопинг нашёл релей Valve —
+    /// берём поправку его региона (ту, что подогнана под пинг в CS2).
+    pub fn target_offset(&self, target: &str, is_region: bool) -> f64 {
+        if let Some(a) = self.auto.active.as_ref() {
+            if a.addr == target {
+                return a.pop.as_deref().map_or(0.0, |p| self.cfg.offset_for(p, true)) + a.back;
+            }
+        }
+        self.cfg.offset_for(target, is_region)
     }
 
     pub fn auto_game_name(&self) -> Option<String> {
@@ -159,14 +197,26 @@ impl App {
 
     fn auto_activate(&mut self, exe: String, pids: Vec<u32>, f: &Found) {
         let addr = format!("{}:{}", f.ip, f.port);
+        // это релей Valve? — тогда знаем регион
+        let ip = f.ip.to_string();
+        let pop = {
+            let p = self.ping.lock().unwrap();
+            p.pops.as_object().and_then(|m| m.iter().find(|(_, v)| {
+                v.get("relays").and_then(|r| r.as_array()).map_or(false, |rs| {
+                    rs.iter().any(|r| r.get("ipv4").and_then(|x| x.as_str()) == Some(ip.as_str()))
+                })
+            }).map(|(k, _)| k.clone()))
+        };
         {
             let mut p = self.ping.lock().unwrap();
             p.target = addr.clone();
             p.reset();
         }
-        log(&format!("автопинг: {exe} → {addr} ({} пакетов за 3 с)", f.n));
+        log(&format!("автопинг: {exe} → {addr} ({} пакетов за 3 с){}", f.n,
+                     pop.as_deref().map(|p| format!(", регион Valve {p}")).unwrap_or_default()));
         self.auto.note = String::new();
-        self.auto.active = Some(Active { exe, addr, pids, since: Instant::now(), ok_seen: false });
+        self.auto.active = Some(Active { exe, addr, pids, since: Instant::now(), ok_seen: false, pop,
+                                         from_log: false, back: 0.0, steam_front: None, calibrated: false });
         self.render();
     }
 
@@ -180,6 +230,56 @@ impl App {
         });
     }
 
+    /// Маршрут катки из лога CS2: релей, участок до сервера, пинг Steam.
+    fn auto_from_log(&mut self, pid: u32, r: crate::cs2log::Route) {
+        let addr = format!("{}:{}", r.ip, r.port);
+        let same = self.auto.active.as_ref().map_or(false, |a| a.from_log && a.addr == addr);
+        if !same {
+            let mut p = self.ping.lock().unwrap();
+            p.target = addr.clone();
+            p.reset();
+        }
+        log(&format!("CS2 (console.log): релей {} {addr}, Steam {:.0} мс, до сервера +{:.0} мс",
+                     r.pop, r.front, r.back));
+        self.auto.note = String::new();
+        self.auto.suppressed = None;
+        self.auto.active = Some(Active {
+            exe: "cs2.exe".into(), addr, pids: vec![pid], since: Instant::now(), ok_seen: false,
+            pop: Some(r.pop), from_log: true, back: r.back, steam_front: Some(r.front), calibrated: same,
+        });
+        self.render();
+    }
+
+    /// Автокалибровка: в момент подключения Steam написал свой пинг до релея — сравниваем со своим
+    /// замером того же релея и запоминаем разницу для этого региона. Дальше пинг совпадает с игрой.
+    fn auto_calibrate(&mut self) {
+        let Some(a) = self.auto.active.as_mut() else { return };
+        if a.calibrated || !a.from_log || a.since.elapsed() < Duration::from_secs(25) {
+            return;
+        }
+        let (Some(front), Some(pop)) = (a.steam_front, a.pop.clone()) else { return };
+        // медиана сырых замеров за последние ~20 с — устойчивее, чем текущее значение
+        let mut v: Vec<f64> = { let p = self.ping.lock().unwrap(); p.hist.iter().rev().take(20).filter_map(|x| *x).collect() };
+        if v.len() < 15 {
+            return;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let raw = v[v.len() / 2];
+        a.calibrated = true;
+        // в табло CS2 пинг примерно на 1 мс больше пинга Steam до релея
+        let mut m = self.cfg.v.get("auto_offsets").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+        let fresh = (front + 1.0 - raw).clamp(-5.0, 40.0);
+        // усредняем с прошлыми катками в этом регионе, чтобы одна неудачная не сбивала поправку
+        let off = match m.get(&pop).and_then(|x| x.as_f64()) {
+            Some(old) => (old * 0.6 + fresh * 0.4).round(),
+            None => fresh.round(),
+        };
+        m.insert(pop.clone(), serde_json::json!(off));
+        self.cfg.set("auto_offsets", serde_json::Value::Object(m));
+        log(&format!("автокалибровка: {pop} — Steam {front:.0} мс, NetMeter {raw:.0} мс → поправка {off:+.0}"));
+        self.render();
+    }
+
     /// Раз в секунду.
     pub fn auto_tick(&mut self) {
         if !self.auto_on() {
@@ -187,6 +287,36 @@ impl App {
             return;
         }
         let now = Instant::now();
+        // CS2 с -condebug: маршрут катки берём прямо из её лога (точно и без прав администратора)
+        let cs2 = processes().into_iter().find(|p| p.2 == "cs2.exe").map(|p| p.0);
+        if let Some(pid) = cs2 {
+            for ev in self.auto.log.poll(pid) {
+                match ev {
+                    crate::cs2log::Event::Connected(r) => self.auto_from_log(pid, r),
+                    crate::cs2log::Event::Disconnected => {
+                        if self.auto.active.as_ref().map_or(false, |a| a.from_log) {
+                            self.auto_restore("катка закончилась");
+                        }
+                    }
+                }
+            }
+            self.auto_calibrate();
+            if self.auto.active.as_ref().map_or(false, |a| a.from_log) {
+                let (st, ms) = { let p = self.ping.lock().unwrap(); (p.status, p.ms) };
+                if let Some(a) = self.auto.active.as_mut() {
+                    if st == Status::Ok && ms.is_some() {
+                        a.ok_seen = true;
+                    }
+                }
+                return; // маршрут известен точно — слушать трафик не нужно
+            }
+            if !self.auto.log.found() && self.auto.active.is_none() && self.auto.note.is_empty() {
+                self.auto.note = "для точного пинга в CS2 добавь -condebug в параметры запуска игры".into();
+            }
+        } else if self.auto.active.as_ref().map_or(false, |a| a.from_log) {
+            self.auto_restore("игра закрыта");
+            return;
+        }
         // результат прослушки
         let got = self.auto.result.lock().unwrap().take();
         if let Some((exe, pids, r)) = got {

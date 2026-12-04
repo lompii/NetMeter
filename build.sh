@@ -19,4 +19,8 @@ $CARGO build --release $CARGO_FLAGS --target $T --bin NetMeterSetup
 mkdir -p dist
 cp payload/NetMeter.exe dist/NetMeter.exe
 x86_64-w64-mingw32-strip -o dist/NetMeterSetup.exe target/$T/release/NetMeterSetup.exe
+# копия установщика с номером версии в имени (для релиза на GitHub)
+VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2 | sed 's/\.0$//')
+rm -f dist/NetMeterSetup-*.exe
+cp dist/NetMeterSetup.exe "dist/NetMeterSetup-$VER.exe"
 ls -la dist
