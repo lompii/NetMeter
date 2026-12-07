@@ -144,9 +144,11 @@ const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 pub fn open(tab: usize) {
     let mut tab = tab.min(TABS.len() - 1);
     let mut reopen = false;
-    ui::open("NetMeter — настройки", 580.0, 1000, Box::new(move |u| {
+    let new_ui = !crate::style::is_old();
+    ui::open("NetMeter — настройки", if new_ui { 760.0 } else { 580.0 }, 1000, Box::new(move |u| {
         let Some(s) = snap() else { u.skip(); return true };
-        if let Some(t) = u.tabs(&TABS, tab) {
+        let picked = if new_ui { u.side_tabs(&TABS, tab) } else { u.tabs(&TABS, tab) };
+        if let Some(t) = picked {
             tab = t;
         }
         let mut keep = true;
@@ -510,7 +512,7 @@ pub fn open(tab: usize) {
                 u.gap(12.0);
                 u.section("Меню по правому клику");
                 let mut fm = with_app(|a| a.cfg.b("full_menu")).unwrap_or(false);
-                if u.check("Полное меню, как раньше (сервер пинга, оверлей, инструменты)", &mut fm) {
+                if u.check("Меню по правому клику, как раньше (без него правый клик открывает главное окно)", &mut fm) {
                     set("full_menu", json!(fm));
                 }
                 u.gap(12.0);

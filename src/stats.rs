@@ -95,6 +95,7 @@ pub enum Hit {
     FlushDns,
     Apps,
     Settings,
+    Nav(u8),
 }
 
 pub struct StatsWin {
@@ -356,7 +357,8 @@ impl App {
             DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4); // тёмный заголовок
             crate::ui::set_icon(hwnd, self.theme.icon);
             let wt = self.wt();
-            let banner = if wt.festive() {
+            let _ = wt;
+            let banner = if self.theme.festive() {
                 SetTimer(hwnd, 2, 40, None); // анимация шапки — 25 кадров/с
                 Some(crate::banner::Banner::new(self.theme.key, cw, self.s(64.0), self.scale))
             } else {
@@ -438,7 +440,7 @@ impl App {
         let gh = s(90.0);
         let head = cpy + lhb + s(4.0);
         M {
-            ban: if self.wt().festive() { s(64.0) } else { 0 },
+            ban: if self.theme.festive() { s(64.0) } else { 0 },
             lh, lhb, big, mid, sm, btn, pad, gap, cpx, cpy, gw, gh,
             ping_h: head + big.max(2 * lh) + s(6.0) + gh + sm + cpy,
             speed_h: head + mid + s(6.0) + gh + sm + cpy,
@@ -451,6 +453,9 @@ impl App {
     }
 
     fn layout_size(&self, p: &Pen) -> (i32, i32) {
+        if !crate::style::is_old() {
+            return self.dash_size();
+        }
         let m = self.metrics(p);
         let col = m.gw + 2 * m.cpx;
         let left = m.ping_h + m.speed_h + m.reg_h + 3 * m.gap + m.btn;
@@ -491,7 +496,7 @@ impl App {
             let hits = {
                 let p = Pen { dc: mem, fonts: &sw.fonts };
                 p.fill(0, 0, cw, ch, self.wt().bg);
-                self.draw_all(&p)
+                if crate::style::is_old() { self.draw_all(&p) } else { self.draw_dash(&p) }
             };
             BitBlt(hdc, 0, ban, cw, ch - ban, mem, 0, ban, SRCCOPY);
             SelectObject(mem, old);
@@ -919,6 +924,14 @@ fn on_click(hwnd: HWND, hit: Hit) {
         }
         Hit::Apps => crate::apps::open_window(),
         Hit::Settings => { with_app(|a| a.post_form(crate::ID_SETTINGS)); }
+        Hit::Nav(i) => match i {
+            0 => {}
+            1 => { with_app(|a| a.post_form(crate::ID_SETTINGS_PING)); }
+            2 => crate::apps::open_window(),
+            3 => { with_app(|a| a.post_form(crate::ID_SETTINGS_OV)); }
+            4 => crate::lan::open_window(),
+            _ => { with_app(|a| a.post_form(crate::ID_SETTINGS)); }
+        },
         Hit::Limit => {
             let cur = with_app(|a| a.cfg.f("month_limit_gb").unwrap_or(0.0)).unwrap_or(0.0);
             if let Some(v) = limit_menu(hwnd, cur) {
@@ -1025,5 +1038,514 @@ unsafe extern "system" fn stats_wndproc(hwnd: HWND, msg_: u32, wp: WPARAM, lp: L
             0
         }
         _ => DefWindowProcW(hwnd, msg_, wp, lp),
+    }
+}
+
+// ================================================================ новые интерфейсы (как на макетах)
+
+/// Цвета карточек в стиле интерфейса: (загрузка, отдача, пинг, трафик).
+fn dash_cols(key: &str) -> (u32, u32, u32, u32) {
+    match key {
+        "neon" => (0x00e5ff, 0xff2bd6, 0x39ff7a, 0xa85cff),
+        "terminal" => (0x89ddff, 0xff9e64, 0x9ece6a, 0xbb9af7),
+        "hud" => (0xff8a1f, 0xa6adb7, 0x4cd964, 0xff8a1f),
+        "fluent" => (0x0b5cad, 0xc45d00, 0x1a7f37, 0x0b5cad),
+        _ => (0x5fb4ff, 0xffb36b, 0x7fd18b, 0x5fb4ff),
+    }
+}
+
+const NAV: [&str; 6] = ["Обзор", "Пинг", "Трафик", "Оверлей", "Кто в сети", "Настройки"];
+
+struct DM {
+    ban: i32,
+    side: i32,
+    top: i32,
+    pad: i32,
+    gap: i32,
+    colw: i32,
+    r1: i32,
+    r2: i32,
+    r3: i32,
+    r4: i32,
+    r5: i32,
+}
+
+impl App {
+    fn dash_metrics(&self) -> DM {
+        let s = |v: f64| self.s(v);
+        let key = crate::style::get().key;
+        let side_nav = matches!(key, "graphite" | "fluent");
+        DM {
+            ban: if self.theme.festive() { s(64.0) } else { 0 },
+            side: if side_nav { s(190.0) } else { 0 },
+            top: if side_nav { 0 } else { s(50.0) },
+            pad: s(18.0),
+            gap: s(14.0),
+            colw: s(300.0),
+            r1: s(112.0),
+            r2: s(170.0),
+            r3: s(170.0),
+            r4: s(76.0),
+            r5: s(44.0),
+        }
+    }
+
+    fn dash_size(&self) -> (i32, i32) {
+        let m = self.dash_metrics();
+        let w = m.side + 2 * m.pad + 3 * m.colw + 2 * m.gap;
+        let h = m.ban + m.top + 2 * m.pad + m.r1 + m.r2 + m.r3 + m.r4 + m.r5 + 4 * m.gap;
+        (w, h)
+    }
+
+    /// Карточка в стиле интерфейса; возвращает y, с которого начинается содержимое.
+    fn dash_card(&self, p: &Pen, x: i32, y: i32, w: i32, h: i32, title: &str, col: u32) -> i32 {
+        let s = |v: f64| self.s(v);
+        let st = crate::style::get();
+        let th = self.wt();
+        let title = crate::style::title(&crate::i18n::tr(title));
+        let (cpx, cpy) = (s(16.0), s(12.0));
+        match st.key {
+            "neon" => {
+                rrect(p.dc, x, y, x + w, y + h, s(4.0), None, Some(mix(col, th.bg, 0.55)));
+                p.clip(x + cpx, y + cpy, &title, F::Small, col, w - 2 * cpx);
+                y + cpy + p.line_h(F::Small) + s(6.0)
+            }
+            "terminal" => {
+                let ly = y + p.line_h(F::Bold) / 2;
+                rrect(p.dc, x, ly, x + w, y + h, s(6.0), None, Some(mix(col, th.bg, 0.45)));
+                let tw = p.tw(F::Bold, &title).min(w - s(40.0));
+                p.fill(x + s(12.0), ly - 1, x + s(20.0) + tw, ly + 2, th.bg);
+                p.clip(x + s(16.0), y, &title, F::Bold, col, tw + 2);
+                y + p.line_h(F::Bold) + s(6.0)
+            }
+            "hud" => {
+                p.fill(x, y, x + w, y + h, th.card);
+                p.fill(x, y, x + s(4.0), y + h, col);
+                p.clip(x + cpx + s(2.0), y + cpy, &title, F::Bold, 0xa6adb7, w - 2 * cpx);
+                y + cpy + p.line_h(F::Bold) + s(4.0)
+            }
+            "fluent" => {
+                rrect(p.dc, x, y, x + w, y + h, s(8.0), Some(0xffffff), Some(0xe1e5eb));
+                p.clip(x + cpx, y + cpy, &title, F::Norm, 0x5c636c, w - 2 * cpx);
+                y + cpy + p.line_h(F::Norm) + s(4.0)
+            }
+            _ => {
+                rrect(p.dc, x, y, x + w, y + h, s(10.0), Some(th.card), None);
+                p.clip(x + cpx, y + cpy, &title, F::Norm, DIM, w - 2 * cpx);
+                y + cpy + p.line_h(F::Norm) + s(4.0)
+            }
+        }
+    }
+
+    /// График: линия (или столбики у «Терминала») по значениям, None — пропуск.
+    fn dash_graph(&self, p: &Pen, g: &Gfx, x: i32, y: i32, w: i32, h: i32, data: &[Option<f64>], n: usize,
+                  vmax: f64, col: u32, area: bool) {
+        let bars = crate::style::get().key == "terminal";
+        let th = self.wt();
+        for k in 1..4 {
+            let yy = y + h * k / 4;
+            p.fill(x, yy, x + w, yy + 1, th.line);
+        }
+        if bars {
+            let cols = 48usize.min(n);
+            let per = (n as f64 / cols as f64).max(1.0);
+            let bw = w as f64 / cols as f64;
+            let off = n.saturating_sub(data.len());
+            for c in 0..cols {
+                let (a, b) = ((c as f64 * per) as usize, (((c + 1) as f64 * per) as usize).min(n));
+                let vals: Vec<f64> = (a..b).filter_map(|i| i.checked_sub(off).and_then(|j| data.get(j)).copied().flatten()).collect();
+                if vals.is_empty() {
+                    continue;
+                }
+                let v = vals.iter().cloned().fold(0.0, f64::max);
+                let hh = ((v / vmax).min(1.0) * (h - 2) as f64) as i32;
+                let bx = x + (c as f64 * bw) as i32;
+                let c2 = if v / vmax > 0.75 { 0xe0af68 } else { col };
+                p.fill(bx + 1, y + h - hh, bx + (bw as i32 - 1).max(2), y + h, c2);
+            }
+            return;
+        }
+        let step = w as f64 / (n.max(2) - 1) as f64;
+        let off = n.saturating_sub(data.len());
+        let mut pts: Vec<gp::PointF> = Vec::new();
+        let mut segs: Vec<Vec<gp::PointF>> = Vec::new();
+        for (i, v) in data.iter().enumerate() {
+            let xx = x as f64 + (off + i) as f64 * step;
+            match v {
+                None => {
+                    if pts.len() > 1 {
+                        segs.push(std::mem::take(&mut pts));
+                    }
+                    pts.clear();
+                }
+                Some(v) => pts.push(pf(xx, y as f64 + h as f64 - 2.0 - (v / vmax).min(1.0) * (h as f64 - 6.0))),
+            }
+        }
+        if pts.len() > 1 {
+            segs.push(pts);
+        }
+        for sgm in &segs {
+            if area {
+                let mut poly = vec![pf(sgm[0].X as f64, (y + h) as f64)];
+                poly.extend_from_slice(sgm);
+                poly.push(pf(sgm[sgm.len() - 1].X as f64, (y + h) as f64));
+                g.polygon(&poly, mix(col, th.card, 0.78));
+            }
+            g.lines(sgm, col, 2.2 * self.scale as f32);
+        }
+    }
+
+    fn draw_dash(&self, p: &Pen) -> Vec<(RECT, Hit)> {
+        let s = |v: f64| self.s(v);
+        let m = self.dash_metrics();
+        let st = crate::style::get();
+        let th = self.wt();
+        let (c_down, c_up, c_ping, c_traf) = dash_cols(st.key);
+        let bits = self.cfg.b("bits");
+        let d = today();
+        let g = Gfx::new(p.dc);
+        let mut hits: Vec<(RECT, Hit)> = Vec::new();
+        let (cw, ch) = self.dash_size();
+        let oy = m.ban;
+
+        // ---------------- навигация ----------------
+        if m.side > 0 {
+            let nav_bg = if st.key == "fluent" { th.bg } else { mix(th.bg, 0x000000, 0.25) };
+            p.fill(0, oy, m.side, ch, nav_bg);
+            p.fill(m.side - 1, oy, m.side, ch, th.line);
+            let mut y = oy + s(18.0);
+            let bx = s(16.0);
+            rrect(p.dc, bx, y, bx + s(24.0), y + s(24.0), s(6.0), Some(st.accent), None);
+            p.text(bx + s(34.0), y + (s(24.0) - p.line_h(F::Mid)) / 2, "NetMeter", F::Mid, FG, 0);
+            y += s(46.0);
+            for (i, t) in NAV.iter().enumerate() {
+                let rc = RECT { left: s(10.0), top: y, right: m.side - s(10.0), bottom: y + s(36.0) };
+                if i == 0 {
+                    let sel = if st.key == "fluent" { 0xe4e8ee } else { mix(th.card, 0xffffff, 0.04) };
+                    rrect(p.dc, rc.left, rc.top, rc.right, rc.bottom, s(7.0), Some(sel), None);
+                    if st.key == "fluent" {
+                        p.fill(rc.left + s(4.0), rc.top + s(10.0), rc.left + s(7.0), rc.bottom - s(10.0), st.accent);
+                    }
+                }
+                p.text(rc.left + s(14.0), rc.top + (s(36.0) - p.line_h(F::Norm)) / 2, t, F::Norm, if i == 0 { FG } else { DIM }, 0);
+                hits.push((rc, Hit::Nav(i as u8)));
+                y += s(40.0);
+            }
+            let ey = ch - s(52.0);
+            let rc = RECT { left: s(10.0), top: ey, right: m.side - s(10.0), bottom: ey + s(36.0) };
+            p.text(rc.left + s(14.0), rc.top + (s(36.0) - p.line_h(F::Norm)) / 2, "Выход", F::Norm, DIM, 0);
+            hits.push((rc, Hit::CloseApp));
+            p.text(rc.left + s(14.0), ey - s(22.0), &format!("версия {}", crate::update::short(crate::update::CURRENT)), F::Small, DIM, 0);
+        } else {
+            let nav_bg = mix(th.bg, th.card, 0.6);
+            p.fill(0, oy, cw, oy + m.top, nav_bg);
+            let line_col = if st.key == "hud" { st.accent } else { th.line };
+            p.fill(0, oy + m.top - if st.key == "hud" { s(2.0) } else { 1 }, cw, oy + m.top, line_col);
+            let (brand, bcol) = match st.key {
+                "neon" => ("NET//METER", 0xff2bd6),
+                "hud" => ("NETMETER", FG),
+                _ => ("netmeter", st.accent),
+            };
+            let mut x = s(20.0);
+            x += p.text(x, oy + (m.top - p.line_h(F::Mid)) / 2, brand, F::Mid, bcol, 0) + s(24.0);
+            for (i, t) in NAV.iter().enumerate().take(5) {
+                let label = match st.key {
+                    "terminal" => format!("{}{}", ["¹", "²", "³", "⁴", "⁵"][i], crate::i18n::tr(t).to_lowercase()),
+                    "hud" => crate::i18n::tr(t).to_uppercase(),
+                    _ => crate::i18n::tr(t).into_owned(),
+                };
+                let tw = p.tw(F::Bold, &label);
+                let rc = RECT { left: x - s(10.0), top: oy, right: x + tw + s(10.0), bottom: oy + m.top - 2 };
+                let on = i == 0;
+                if on && st.key == "hud" {
+                    p.fill(rc.left, rc.top, rc.right, rc.bottom, st.accent);
+                }
+                let col = if on { if st.key == "hud" { 0x111316 } else { st.accent } } else { DIM };
+                p.text(x, oy + (m.top - p.line_h(F::Bold)) / 2, &label, F::Bold, col, 0);
+                hits.push((rc, Hit::Nav(i as u8)));
+                x += tw + s(24.0);
+            }
+            // справа: «Настройки» и «Выход»
+            let mut rx = cw - s(18.0);
+            for (t, hit, filled) in [("Выход", Hit::CloseApp, false), ("Настройки", Hit::Nav(5), true)] {
+                let label = if st.key == "hud" { crate::i18n::tr(t).to_uppercase() } else if st.key == "terminal" { crate::i18n::tr(t).to_lowercase() } else { crate::i18n::tr(t).into_owned() };
+                let tw = p.tw(F::Bold, &label) + s(20.0);
+                let (l, t2, r, b) = (rx - tw, oy + (m.top - s(30.0)) / 2, rx, oy + (m.top + s(30.0)) / 2);
+                if filled {
+                    if st.key == "neon" {
+                        rrect(p.dc, l, t2, r, b, s(3.0), None, Some(0xff2bd6));
+                        p.text(l + tw / 2, t2 + (s(30.0) - p.line_h(F::Bold)) / 2, &label, F::Bold, 0xff2bd6, 2);
+                    } else {
+                        rrect(p.dc, l, t2, r, b, s(4.0), Some(st.accent), None);
+                        p.text(l + tw / 2, t2 + (s(30.0) - p.line_h(F::Bold)) / 2, &label, F::Bold, th.bg, 2);
+                    }
+                } else {
+                    p.text(l + tw / 2, t2 + (s(30.0) - p.line_h(F::Bold)) / 2, &label, F::Bold, DIM, 2);
+                }
+                hits.push((RECT { left: l, top: t2, right: r, bottom: b }, hit));
+                rx = l - s(10.0);
+            }
+        }
+
+        let x0 = m.side + m.pad;
+        let colx = |c: i32| x0 + c * (m.colw + m.gap);
+        let span = |n: i32| n * m.colw + (n - 1) * m.gap;
+        let mut y = oy + m.top + m.pad;
+
+        // ---------------- ряд 1: загрузка, отдача, пинг ----------------
+        let ps = self.ping.lock().unwrap();
+        let target = ps.target.clone();
+        let is_reg = ps.is_region(&target);
+        let po = self.target_offset(&target, is_reg);
+        let auto = self.auto_label();
+        let pname = auto.clone().map(|l| format!("авто · {l}"))
+            .or_else(|| region_name(&target).map(|n| format!("CS2 · {n}")))
+            .or_else(|| self.cfg.custom_targets().iter().find(|(_, a)| *a == target).map(|(n, _)| n.clone()))
+            .unwrap_or_else(|| target.clone());
+        let ping_now = match ps.status { Status::Lost => None, _ => ps.ms.map(|v| v + po) };
+        let pgraph: Vec<Option<f64>> = ps.graph.iter().map(|v| v.map(|x| x + po)).collect();
+        let loss = ps.loss;
+        drop(ps);
+        let vals: Vec<f64> = pgraph.iter().filter_map(|v| *v).collect();
+        let (mn, mean, mx, jit) = if vals.is_empty() { (0.0, 0.0, 0.0, 0.0) } else {
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let jit = if vals.len() > 1 { vals.windows(2).map(|w| (w[0] - w[1]).abs()).sum::<f64>() / (vals.len() - 1) as f64 } else { 0.0 };
+            (vals.iter().cloned().fold(f64::MAX, f64::min), mean, vals.iter().cloned().fold(f64::MIN, f64::max), jit)
+        };
+        let peaks = &self.usage.v["peaks"][d.iso()];
+        let pk_d = peaks.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let pk_u = peaks.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let bright = |c: u32| if matches!(st.key, "neon" | "terminal") { mix(c, 0xffffff, 0.75) } else { c };
+        let big = |x: i32, y: i32, v: &str, unit: &str, col: u32| {
+            let w1 = p.text(x, y, v, F::Big, col, 0);
+            p.text(x + w1 + s(6.0), y + p.line_h(F::Big) - p.line_h(F::Norm) - s(4.0), unit, F::Norm, DIM, 0);
+        };
+        let split = |t: String| -> (String, String) {
+            match t.rsplit_once(' ') { Some((a, b)) => (a.to_string(), b.to_string()), None => (t, String::new()) }
+        };
+        for (c, (title, val, sub, col)) in [
+            ("Загрузка ↓", fmt_speed(self.down, bits), format!("пик сегодня {}", fmt_speed(pk_d, bits)), c_down),
+            ("Отдача ↑", fmt_speed(self.up, bits), format!("пик сегодня {}", fmt_speed(pk_u, bits)), c_up),
+        ].into_iter().enumerate() {
+            let cy = self.dash_card(p, colx(c as i32), y, m.colw, m.r1, title, col);
+            let (v, u) = split(val);
+            big(colx(c as i32) + s(16.0), cy, &v, &u, bright(if st.key == "fluent" { FG } else { col }));
+            p.clip(colx(c as i32) + s(16.0), y + m.r1 - s(12.0) - p.line_h(F::Small), &sub, F::Small, DIM, m.colw - s(32.0));
+        }
+        {
+            let cy = self.dash_card(p, colx(2), y, m.colw, m.r1, &format!("Пинг · {pname}"), c_ping);
+            match ping_now {
+                Some(v) => big(colx(2) + s(16.0), cy, &format!("{v:.0}"), "мс", ping_col(v)),
+                None => { p.text(colx(2) + s(16.0), cy, "нет ответа", F::Big, C_BAD, 0); }
+            }
+            p.clip(colx(2) + s(16.0), y + m.r1 - s(12.0) - p.line_h(F::Small),
+                   &format!("джиттер {jit:.1} мс · потери {loss:.0}%"), F::Small, DIM, m.colw - s(32.0));
+        }
+        y += m.r1 + m.gap;
+
+        // ---------------- ряд 2: график пинга + трафик ----------------
+        {
+            let w = span(2);
+            let cy = self.dash_card(p, colx(0), y, w, m.r2, "Пинг — последние 5 минут", c_ping);
+            let info = format!("мин {mn:.0} · сред {mean:.0} · макс {mx:.0}");
+            p.text(colx(0) + w - s(16.0), y + s(12.0), &info, F::Small, DIM, 1);
+            let vmax = if vals.is_empty() { 100.0 } else { nice_max(mx * 1.2) };
+            self.dash_graph(p, &g, colx(0) + s(16.0), cy + s(4.0), w - s(32.0), y + m.r2 - cy - s(18.0), &pgraph, 300, vmax, c_ping, false);
+        }
+        {
+            let x = colx(2);
+            let cy = self.dash_card(p, x, y, m.colw, m.r2, "Трафик Σ", c_traf);
+            let ym = d.ym();
+            let today_s = d.iso();
+            let (tr, tt) = self.sum(|k| k == today_s);
+            let (mr, mt) = self.sum(|k| k.starts_with(&ym));
+            let lh = p.line_h(F::Norm) + s(6.0);
+            let xr = x + m.colw - s(16.0);
+            p.text(x + s(16.0), cy, "Сегодня", F::Norm, FG, 0);
+            p.text(xr, cy, &fmt_size(tr + tt), F::Bold, FG, 1);
+            p.text(x + s(16.0), cy + lh, "Месяц", F::Norm, FG, 0);
+            p.text(xr, cy + lh, &fmt_size(mr + mt), F::Bold, FG, 1);
+            let month = mr + mt;
+            let lim_gb = self.cfg.f("month_limit_gb").unwrap_or(0.0);
+            let by = cy + 2 * lh + s(6.0);
+            let bw = m.colw - s(32.0);
+            if st.key == "terminal" {
+                let n = 24;
+                let frac = if lim_gb > 0.0 { (month / (lim_gb * 1024f64.powi(3))).min(1.0) } else { 0.0 };
+                for i in 0..n {
+                    let bx = x + s(16.0) + i * bw / n;
+                    let on = (i as f64) < frac * n as f64;
+                    let t = i as f64 / n as f64;
+                    let c = if !on { th.line } else if t < 0.5 { 0x9ece6a } else if t < 0.8 { 0xe0af68 } else { 0xf7768e };
+                    p.fill(bx, by, bx + bw / n - s(2.0), by + s(10.0), c);
+                }
+            } else {
+                rrect(p.dc, x + s(16.0), by, x + s(16.0) + bw, by + s(8.0), s(4.0), Some(th.line), None);
+                if lim_gb > 0.0 {
+                    let frac = (month / (lim_gb * 1024f64.powi(3))).min(1.0);
+                    let col = if frac >= 1.0 { C_BAD } else if frac >= 0.9 { 0xffb74d } else { c_traf };
+                    let fw = ((bw as f64 * frac) as i32).max(s(8.0));
+                    rrect(p.dc, x + s(16.0), by, x + s(16.0) + fw, by + s(8.0), s(4.0), Some(col), None);
+                }
+            }
+            let ty = by + s(18.0);
+            let txt = if lim_gb > 0.0 {
+                let left = days_in_month(d.y, d.m) - d.d + 1;
+                format!("{} из {} ГБ · до конца месяца {} дн.", fmt_size(month), fmt_gb(lim_gb), left)
+            } else {
+                "лимит на месяц не задан".to_string()
+            };
+            p.clip(x + s(16.0), ty, &txt, F::Small, DIM, bw);
+            let lt = "изменить лимит";
+            let lw = p.tw(F::Small, lt);
+            p.text(x + s(16.0), ty + p.line_h(F::Small) + s(4.0), lt, F::Small, st.accent, 0);
+            hits.push((RECT { left: x + s(12.0), top: ty + p.line_h(F::Small), right: x + s(20.0) + lw, bottom: ty + 2 * p.line_h(F::Small) + s(8.0) }, Hit::Limit));
+            let at = "по программам →";
+            let aw = p.tw(F::Bold, at);
+            let ay = y + m.r2 - s(14.0) - p.line_h(F::Bold);
+            p.text(x + s(16.0), ay, at, F::Bold, st.accent, 0);
+            hits.push((RECT { left: x + s(12.0), top: ay - s(4.0), right: x + s(20.0) + aw, bottom: ay + p.line_h(F::Bold) + s(4.0) }, Hit::Apps));
+        }
+        y += m.r2 + m.gap;
+
+        // ---------------- ряд 3: скорость + по дням ----------------
+        {
+            let w = span(2);
+            let cy = self.dash_card(p, colx(0), y, w, m.r3, "Скорость — последние 2 минуты", c_down);
+            p.text(colx(0) + w - s(16.0), y + s(12.0), "↓ загрузка · ↑ отдача", F::Small, DIM, 1);
+            let data: Vec<(f64, f64)> = self.spd_hist.iter().cloned().collect();
+            let vmax = nice_max(data.iter().map(|(a, b)| a.max(*b)).fold(1024.0, f64::max) * 1.1);
+            let down: Vec<Option<f64>> = data.iter().map(|v| Some(v.0)).collect();
+            let up: Vec<Option<f64>> = data.iter().map(|v| Some(v.1)).collect();
+            let (gx, gy, gw, gh) = (colx(0) + s(16.0), cy + s(4.0), w - s(32.0), y + m.r3 - cy - s(18.0));
+            self.dash_graph(p, &g, gx, gy, gw, gh, &down, 120, vmax, c_down, true);
+            if st.key != "terminal" {
+                self.dash_graph(p, &g, gx, gy, gw, gh, &up, 120, vmax, c_up, false);
+            }
+            p.text(gx + s(4.0), gy + s(2.0), &fmt_speed(vmax, bits), F::Small, DIM, 0);
+        }
+        {
+            let x = colx(2);
+            let cy = self.dash_card(p, x, y, m.colw, m.r3, "По дням — 14 дней", c_traf);
+            let days: Vec<Date> = (0..14).map(|i| add_days(d, i - 13)).collect();
+            let vals: Vec<(f64, f64)> = days.iter().map(|dd| {
+                let v = &self.usage.v["days"][dd.iso()];
+                (v.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0), v.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0))
+            }).collect();
+            let vmax = vals.iter().map(|(r, t)| r + t).fold(1.0, f64::max);
+            let (gx, gw) = (x + s(16.0), m.colw - s(32.0));
+            let yb = y + m.r3 - s(14.0) - p.line_h(F::Small) - s(4.0);
+            let avail = (yb - cy - s(6.0)) as f64;
+            let bw = gw as f64 / 14.0;
+            for (i, (dd, (r, t))) in days.iter().zip(vals.iter()).enumerate() {
+                let b0 = gx + (i as f64 * bw + bw * 0.18) as i32;
+                let b1 = gx + ((i + 1) as f64 * bw - bw * 0.18) as i32;
+                let hr = (r / vmax * avail) as i32;
+                let ht = (t / vmax * avail) as i32;
+                if r + t > 0.0 {
+                    p.fill(b0, yb - hr, b1, yb, c_down);
+                    p.fill(b0, yb - hr - ht, b1, yb - hr, c_up);
+                } else {
+                    p.fill(b0, yb - s(2.0), b1, yb, th.line);
+                }
+                if i % 2 == 1 || *dd == d {
+                    p.text((b0 + b1) / 2, yb + s(4.0), &format!("{:02}", dd.d), F::Small, if *dd == d { FG } else { DIM }, 2);
+                }
+            }
+            p.text(x + m.colw - s(16.0), y + s(12.0), &format!("макс. {}", fmt_size(vmax)), F::Small, DIM, 1);
+        }
+        y += m.r3 + m.gap;
+
+        // ---------------- ряд 4: программы ----------------
+        {
+            let w = span(3);
+            let cy = self.dash_card(p, colx(0), y, w, m.r4, "Трафик по программам · сегодня", c_traf);
+            let today_s = d.iso();
+            let rows = self.apps_sum(|k| k == today_s);
+            let total: f64 = rows.iter().map(|r| r.1 + r.2).sum();
+            if rows.is_empty() {
+                p.text(colx(0) + s(16.0), cy + s(4.0), &self.apps.status_or("Пока нет данных — NetMeter считает трафик программ с момента запуска."), F::Norm, DIM, 0);
+            }
+            let cwid = (w - s(32.0)) / 4;
+            for (i, (name, rx, tx)) in rows.iter().take(4).enumerate() {
+                let cx = colx(0) + s(16.0) + i as i32 * cwid;
+                p.clip(cx, cy + s(2.0), &crate::apps::pretty(name), F::Bold, FG, cwid - s(12.0));
+                let share = if total > 0.0 { format!(" · {:.0}%", 100.0 * (rx + tx) / total) } else { String::new() };
+                p.clip(cx, cy + s(4.0) + p.line_h(F::Bold), &format!("{}{share}", fmt_size(rx + tx)), F::Norm, DIM, cwid - s(12.0));
+            }
+            hits.push((RECT { left: colx(0), top: y, right: colx(0) + w, bottom: y + m.r4 }, Hit::Apps));
+        }
+        y += m.r4 + m.gap;
+
+        // ---------------- ряд 5: тест скорости, IP ----------------
+        {
+            let sp = self.speed.lock().unwrap().clone();
+            let bt = "Тест скорости";
+            let btw = p.tw(F::Bold, bt) + s(28.0);
+            let bh = m.r5 - s(6.0);
+            let col = if sp.running { th.btn } else { crate::style::primary() };
+            rrect(p.dc, x0, y, x0 + btw, y + bh, if matches!(st.key, "hud") { 0 } else { s(6.0) }, Some(col), None);
+            p.text(x0 + btw / 2, y + (bh - p.line_h(F::Bold)) / 2, bt, F::Bold, if sp.running { DIM } else { 0xfffffe }, 2);
+            if !sp.running {
+                hits.push((RECT { left: x0, top: y, right: x0 + btw, bottom: y + bh }, Hit::SpeedTest));
+            }
+            let f = |v: Option<f64>| match v {
+                None => "—".to_string(),
+                Some(v) if bits => format!("{v:.1} Мбит/с"),
+                Some(v) => format!("{:.1} МБ/с", v / 8.0),
+            };
+            let line = if sp.running || sp.down.is_some() {
+                format!("{}   ↓ {}   ↑ {}   пинг {}", sp.phase, f(sp.down), f(sp.up), sp.ping.map_or("—".into(), |v| format!("{v:.0} мс")))
+            } else {
+                "через Cloudflare, ~15 сек".to_string()
+            };
+            let lx = x0 + btw + s(14.0);
+            p.clip(lx, y + (bh - p.line_h(F::Norm)) / 2, &line, F::Norm, if sp.err.is_empty() { DIM } else { C_BAD }, s(420.0));
+            let ext = self.ext_ip.lock().unwrap().clone();
+            let ip = format!("IP {}  ·  {}", ext.as_deref().unwrap_or("…"), self.netinfo.ip);
+            let rx = x0 + span(3);
+            let iw = p.text(rx, y + (bh - p.line_h(F::Norm)) / 2, &ip, F::Norm, DIM, 1);
+            if ext.is_some() {
+                hits.push((RECT { left: rx - iw, top: y, right: rx, bottom: y + bh }, Hit::CopyIp));
+            }
+        }
+        hits
+    }
+}
+
+fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let f = |sh: u32| {
+        let (x, y) = (((a >> sh) & 0xff) as f64, ((b >> sh) & 0xff) as f64);
+        ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << sh
+    };
+    f(16) | f(8) | f(0)
+}
+
+/// Прямоугольник со скруглёнными углами: заливка и/или рамка.
+fn rrect(dc: HDC, l: i32, t: i32, r: i32, b: i32, rad: i32, fill: Option<u32>, border: Option<u32>) {
+    unsafe {
+        let br = match fill {
+            Some(c) => CreateSolidBrush(cref(crate::theme::fix_fill(c))),
+            None => GetStockObject(NULL_BRUSH) as HBRUSH,
+        };
+        let pen = match border {
+            Some(c) => CreatePen(PS_SOLID, 1, cref(crate::theme::fix_fill(c))),
+            None => GetStockObject(NULL_PEN) as HPEN,
+        };
+        let ob = SelectObject(dc, br);
+        let op = SelectObject(dc, pen);
+        if rad <= 0 {
+            Rectangle(dc, l, t, r + if border.is_none() { 1 } else { 0 }, b + if border.is_none() { 1 } else { 0 });
+        } else {
+            RoundRect(dc, l, t, r, b, rad * 2, rad * 2);
+        }
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        if fill.is_some() {
+            DeleteObject(br);
+        }
+        if border.is_some() {
+            DeleteObject(pen);
+        }
     }
 }

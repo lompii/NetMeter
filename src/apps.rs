@@ -126,6 +126,12 @@ pub struct Apps {
     last_save: Option<Instant>,
 }
 
+impl Apps {
+    pub fn status_or(&self, d: &str) -> String {
+        if self.status.is_empty() { d.to_string() } else { self.status.clone() }
+    }
+}
+
 impl Default for Apps {
     fn default() -> Self {
         let data = match load_json(&data_dir().join("apps.json")) {
@@ -207,7 +213,7 @@ impl App {
     }
 
     /// Сумма по программам за дни, подходящие под `pred`, по убыванию.
-    fn apps_sum(&self, pred: impl Fn(&str) -> bool) -> Vec<(String, f64, f64)> {
+    pub(crate) fn apps_sum(&self, pred: impl Fn(&str) -> bool) -> Vec<(String, f64, f64)> {
         let mut m: HashMap<String, (f64, f64)> = HashMap::new();
         for (day, v) in &self.apps.data {
             if !pred(day) {

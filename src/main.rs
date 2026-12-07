@@ -97,6 +97,7 @@ const ID_AUTO: usize = 480;
 const ID_SETTINGS: usize = 481;
 const ID_SETTINGS_OV: usize = 483;
 const ID_SETTINGS_LOOK: usize = 484;
+const ID_SETTINGS_PING: usize = 485;
 const ID_WIDGET_PING: usize = 482;
 const ID_THEME: usize = 460; // + индекс в THEMES
 const ID_THEME_DATE: usize = 470;
@@ -1377,6 +1378,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_MOUSEMOVE => { with_app(|a| a.mouse_move()); 0 }
         WM_LBUTTONUP => { with_app(|a| a.mouse_up()); 0 }
         WM_RBUTTONUP => {
+            // правый клик сразу открывает главное окно; меню — только если включено «полное меню» (или с Shift)
+            let shift = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0;
+            if !shift && with_app(|a| !a.cfg.b("full_menu")).unwrap_or(true) {
+                with_app(|a| a.post_form(ID_STATS));
+                return 0;
+            }
             if let Some((m, customs, owner)) = with_app(|a| a.build_menu()) {
                 let cmd = menu::track(m, owner);
                 if cmd > 0 {
@@ -1428,6 +1435,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_SETTINGS => settings::open(0),
                 ID_SETTINGS_OV => settings::open(2),
                 ID_SETTINGS_LOOK => settings::open(3),
+                ID_SETTINGS_PING => settings::open(1),
                 _ => {}
             }
             0

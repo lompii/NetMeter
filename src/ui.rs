@@ -183,7 +183,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         let mut ui = Ui {
             hwnd, dc: mem, f: form.fonts, sc, pad, x: pad, y: pad, width: form.width - 2 * pad,
             row: None, click, hits: Vec::new(), edits: std::mem::take(&mut form.edits), used: HashSet::new(),
-            skipped: false,
+            skipped: false, min_y: 0,
         };
         ui.fill(0, 0, form.width, bh, bg());
         keep = f(&mut ui);
@@ -203,7 +203,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             }
             return;
         }
-        let content_h = ui.y + pad;
+        let content_h = (ui.y + pad).max(ui.min_y);
         // поля ввода, которые в этот раз не понадобились, прячем
         for (id, e) in &ui.edits {
             if !ui.used.contains(id) {
@@ -340,6 +340,8 @@ pub struct Ui {
     edits: HashMap<u32, HWND>,
     used: HashSet<u32>,
     skipped: bool,
+    /// окно не ниже этой высоты (боковое меню вкладок)
+    min_y: i32,
 }
 
 impl Ui {
@@ -530,6 +532,40 @@ impl Ui {
         hit
     }
 
+    /// Вкладки столбиком слева (новые интерфейсы). Содержимое дальше идёт справа от них.
+    pub fn side_tabs(&mut self, opts: &[&str], sel: usize) -> Option<usize> {
+        let sw = self.s(180.0);
+        let (_, th) = self.measure("Ag", Font::Norm);
+        let h = th + self.s(16.0);
+        let side_bg = if crate::theme::light() { bg() } else { mix_u32(bg(), 0x000000, 0.25) };
+        self.fill(0, 0, sw, self.y + 10000, side_bg);
+        self.fill(sw - 1, 0, sw, self.y + 10000, btn());
+        let mut y = self.y;
+        let mut hit = None;
+        for (i, o) in opts.iter().enumerate() {
+            let on = i == sel;
+            let (l, r) = (self.s(10.0), sw - self.s(10.0));
+            if on {
+                self.fill(l, y, r, y + h, card());
+                self.fill(l, y + self.s(8.0), l + self.s(3.0), y + h - self.s(8.0), crate::style::accent());
+            }
+            let label = match crate::style::get().key {
+                "hud" => crate::i18n::tr(o).to_uppercase(),
+                "terminal" => format!("{} {}", i + 1, crate::i18n::tr(o).to_lowercase()),
+                _ => crate::i18n::tr(o).into_owned(),
+            };
+            self.draw(l + self.s(14.0), y + (h - th) / 2, &label, if on { Font::Bold } else { Font::Norm }, if on { FG } else { DIM });
+            if self.clicked(RECT { left: l, top: y, right: r, bottom: y + h }) {
+                hit = Some(i);
+            }
+            y += h + self.s(4.0);
+        }
+        self.min_y = y + self.pad;
+        self.x = sw + self.pad;
+        self.width -= sw;
+        hit
+    }
+
     /// Заголовок раздела.
     pub fn section(&mut self, title: &str) {
         let t = crate::style::title(&crate::i18n::tr(title));
@@ -666,4 +702,12 @@ fn w_static(s: &str) -> *const u16 {
 pub fn msg(hwnd: HWND, text: &str, flags: MESSAGEBOX_STYLE) -> i32 {
     let text = &*crate::i18n::tr(text);
     unsafe { MessageBoxW(hwnd, w(text).as_ptr(), w("NetMeter").as_ptr(), flags | MB_SETFOREGROUND) }
+}
+
+fn mix_u32(a: u32, b: u32, t: f64) -> u32 {
+    let f = |sh: u32| {
+        let (x, y) = (((a >> sh) & 0xff) as f64, ((b >> sh) & 0xff) as f64);
+        ((x + (y - x) * t).round().clamp(0.0, 255.0) as u32) << sh
+    };
+    f(16) | f(8) | f(0)
 }

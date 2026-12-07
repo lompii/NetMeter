@@ -304,7 +304,7 @@ const PAIRS: &[(&str, &str)] = &[
     ("кто сколько скачал", "who downloaded how much"), ("устройства домашнего Wi-Fi", "devices on your home Wi-Fi"),
     ("если сайты не открываются", "if websites don't open"), ("сразу в буфер обмена", "straight to clipboard"),
     ("системные настройки", "system settings"), ("адаптеры", "adapters"), ("Другое:", "Other:"),
-    ("Меню по правому клику", "Right-click menu"), ("Полное меню, как раньше (сервер пинга, оверлей, инструменты)", "Full menu as before (ping server, overlay, tools)"),
+    ("Меню по правому клику", "Right-click menu"), ("Меню по правому клику, как раньше (без него правый клик открывает главное окно)", "Right-click menu as before (otherwise right-click opens the main window)"), ("Обзор", "Overview"), ("Кто в сети", "Network devices"), ("изменить лимит", "change limit"), ("Загрузка ↓", "Download ↓"), ("Отдача ↑", "Upload ↑"), ("Трафик Σ", "Traffic Σ"), ("Пинг — последние 5 минут", "Ping — last 5 minutes"), ("Скорость — последние 2 минуты", "Speed — last 2 minutes"), ("↓ загрузка · ↑ отдача", "↓ download · ↑ upload"), ("Трафик по программам · сегодня", "Traffic by app · today"), ("лимит на месяц не задан", "no monthly limit set"), ("Месяц", "Month"), ("версия", "version"),
     ("⚙ Настройки…", "⚙ Settings…"), ("⚙ Настройки", "⚙ Settings"), ("через Cloudflare, ~15 сек", "via Cloudflare, ~15 s"),
     ("установленная версия", "installed version"), ("NetMeter обновлён до", "NetMeter updated to"), ("было:", "was:"), ("Отлично", "Great"), ("Обновить NetMeter до", "Update NetMeter to"), ("Русский", "Русский"), ("Все файлы", "All files"),
     ("Службы Windows", "Windows services"), ("Windows (система)", "Windows (system)"), ("Защитник Windows", "Windows Defender"),
