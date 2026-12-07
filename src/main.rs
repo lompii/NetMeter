@@ -236,7 +236,8 @@ impl App {
             let (f_norm, f_bold, wb) = if face.is_empty() {
                 // шрифт виджета — от интерфейса: неон и терминал — моноширинный, HUD — Bahnschrift
                 match style::get().key {
-                    "neon" | "terminal" => ("Consolas".to_string(), "Consolas".to_string(), 700),
+                    "neon" => ("Consolas".to_string(), "Consolas".to_string(), 400),
+                    "terminal" => ("Consolas".to_string(), "Consolas".to_string(), 700),
                     "hud" => ("Bahnschrift".to_string(), "Bahnschrift SemiBold".to_string(), 700),
                     _ => ("Segoe UI".to_string(), "Segoe UI Semibold".to_string(), 600),
                 }
@@ -1385,7 +1386,8 @@ fn neon_pair(icon: &str, icon_col: Rgb, light: bool) -> (Rgb, Rgb) {
         }
         _ => Rgb(0x00, 0xe5, 0xff),
     };
-    let text = if light { mix_rgb(glow, Rgb(0, 0, 0), 0.45) } else { mix_rgb(glow, Rgb(255, 255, 255), 0.82) };
+    // цифры — светлые, но не белые: мягкий оттенок цвета показателя, без «слепящего» белого
+    let text = if light { mix_rgb(glow, Rgb(0, 0, 0), 0.45) } else { mix_rgb(mix_rgb(glow, Rgb(255, 255, 255), 0.55), Rgb(0xb8, 0xb8, 0xc8), 0.35) };
     (text, glow)
 }
 
@@ -1420,7 +1422,7 @@ fn neon_render(px: &mut [u32], w_: i32, h_: i32, runs: &[(RECT, Rgb)], neon: &[(
     let r2 = (2.0 * scale).round().max(2.0) as usize;
     let g1 = box_blur(&cov, w, h, r1);
     let g2 = box_blur(&box_blur(&cov, w, h, r2), w, h, r2);
-    let strength = if light { 0.5 } else { 0.85 };
+    let strength = if light { 0.35 } else { 0.45 }; // свечение тонкое, не засвечивает цифры
     // ближайшая надпись (с запасом по краям — для свечения)
     let pad = (6.0 * scale) as i32;
     let pick = |x: i32, y: i32| -> Option<(Rgb, Rgb)> {
@@ -1439,7 +1441,7 @@ fn neon_render(px: &mut [u32], w_: i32, h_: i32, runs: &[(RECT, Rgb)], neon: &[(
         for x in 0..w {
             let i = y * w + x;
             let a = cov[i];
-            let ga = ((g1[i] * 1.1 + g2[i] * 0.9).min(255.0) * strength).min(255.0);
+            let ga = ((g1[i] * 0.8 + g2[i] * 0.7).min(255.0) * strength).min(255.0);
             if a < 1.0 && ga < 1.0 {
                 px[i] = 0x0100_0000;
                 continue;
