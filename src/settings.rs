@@ -16,6 +16,8 @@ pub(crate) struct Snap {
     ov_start: bool,
     zapret: (bool, bool),
     zapret_path: String,
+    zapret_mode: usize,
+    zapret_hide: bool,
     month: bool,
     bits: bool,
     hide_fs: bool,
@@ -70,6 +72,8 @@ pub(crate) fn snap() -> Option<Snap> {
             ov_start: a.cfg.b("ov_show_on_start"),
             zapret: a.zapret,
             zapret_path: a.cfg.s("zapret_desk").to_string(),
+            zapret_mode: a.cfg.f("zapret_mode").unwrap_or(0.0) as usize,
+            zapret_hide: a.cfg.b("zapret_hide_off"),
             month: a.cfg.s("sum_mode") == "month",
             bits: a.cfg.b("bits"),
             hide_fs: a.cfg.b("hide_fullscreen"),
@@ -510,35 +514,11 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                         with_app(|a| a.command(id, &[]));
                     }
                 }
-                u.gap(12.0);
-                u.section("Zapret");
-                let (on, desk) = s.zapret;
-                u.text(if on { "Обход блокировок работает (winws запущен)." } else { "Обход блокировок выключен (winws не запущен)." },
-                       if on { ui::GOOD } else { ui::BAD });
-                u.gap(4.0);
-                let found = crate::zapret::find_desk(&s.zapret_path);
-                u.text(&match &found {
-                    Some(p) => format!("{} {}", crate::i18n::tr("Zapret Desk:"), p.display()),
-                    None => crate::i18n::tr("Zapret Desk не найден — укажите, где он лежит.").into_owned(),
-                }, ui::DIM);
-                u.gap(6.0);
-                let mut v = s.widget_zapret;
-                if u.check("Показывать на виджете (Z)", &mut v) {
-                    set("widget_zapret", json!(v));
+                if crate::style::is_old() {
+                    // в новых интерфейсах у Zapret своя страница в меню слева
+                    u.gap(12.0);
+                    zapret_body(u, s);
                 }
-                u.gap(6.0);
-                u.row(|u| {
-                    if let Some(p) = &found {
-                        if u.button(if desk { "Zapret Desk уже открыт — показать" } else { "Открыть Zapret Desk" }, true) {
-                            shell_open(&p.display().to_string());
-                        }
-                    }
-                    if u.button("Указать Zapret Desk…", false) {
-                        if let Some(p) = crate::zapret::pick(u.hwnd) {
-                            set("zapret_desk", json!(p.display().to_string()));
-                        }
-                    }
-                });
             }
             // ---------------- Система ----------------
             _ => {
@@ -629,4 +609,105 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                 });
             }
         }
+}
+
+/// Zapret: если Zapret Desk есть — состояние и что показывать на виджете; если нет — описание
+/// и «Скачать в один клик». Общая для страницы главного окна и вкладки «Инструменты».
+pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
+    let found = crate::zapret::find_desk(&s.zapret_path);
+    let dl = crate::zapret::dl();
+    if found.is_none() || dl.running {
+        u.section("Zapret Desk — Discord и YouTube без блокировок");
+        for t in ["Программа для обхода блокировок и замедления Discord и YouTube (для России).",
+                  "Внутри — проверенные сборки zapret: Flowseal zapret-discord-youtube и bol-van zapret.",
+                  "Сама обновляется с GitHub, включается одной кнопкой и сидит в трее.",
+                  "NetMeter показывает на виджете, работает ли обход."] {
+            u.text(&format!("•  {}", crate::i18n::tr(t)), ui::FG);
+            u.gap(2.0);
+        }
+        u.gap(10.0);
+        if dl.running {
+            u.text(&format!("{} {:.0}%", crate::i18n::tr("Скачиваю…"), dl.progress * 100.0), ui::DIM);
+            u.gap(4.0);
+            u.progress(dl.progress);
+            return;
+        }
+        if !dl.error.is_empty() {
+            u.text(&format!("{} {}", crate::i18n::tr("Не удалось скачать:"), dl.error), ui::BAD);
+            u.gap(6.0);
+        }
+        u.row(|u| {
+            if u.button("Скачать в один клик", true) {
+                crate::zapret::download();
+            }
+            if u.button("Уже есть — указать, где лежит…", false) {
+                if let Some(p) = crate::zapret::pick(u.hwnd) {
+                    set("zapret_desk", json!(p.display().to_string()));
+                }
+            }
+        });
+        u.gap(4.0);
+        u.text("Файл появится на рабочем столе. Для работы обхода Windows спросит права администратора.", ui::DIM);
+        return;
+    }
+    let path = found.unwrap();
+    if let Some(p) = &dl.done {
+        if s.zapret_path != p.display().to_string() {
+            set("zapret_desk", json!(p.display().to_string()));
+        }
+        u.text("Готово — Zapret Desk на рабочем столе.", ui::GOOD);
+        u.gap(6.0);
+    }
+    let (on, desk) = s.zapret;
+    crate::zapret::check_services(60);
+    let sv = crate::zapret::svc();
+    u.section("Zapret Desk");
+    u.text(if on { "Обход блокировок работает (winws запущен)." } else { "Обход блокировок выключен (winws не запущен)." },
+           if on { ui::GOOD } else { ui::BAD });
+    u.gap(4.0);
+    for (name, st) in [("Discord", sv.discord), ("YouTube", sv.youtube)] {
+        let (t, c) = match st {
+            None => (crate::i18n::tr("проверяю…").into_owned(), ui::DIM),
+            Some(true) => (crate::i18n::tr("открывается").into_owned(), ui::GOOD),
+            Some(false) => (crate::i18n::tr("не открывается").into_owned(), ui::BAD),
+        };
+        u.list_row(name, &t, c, false);
+    }
+    u.gap(6.0);
+    u.row(|u| {
+        if u.button(if desk { "Zapret Desk открыт — показать" } else { "Открыть Zapret Desk" }, true) {
+            shell_open(&path.display().to_string());
+        }
+        if u.button("Проверить Discord и YouTube", false) {
+            crate::zapret::check_services(0);
+        }
+        if u.button("Указать другой…", false) {
+            if let Some(p) = crate::zapret::pick(u.hwnd) {
+                set("zapret_desk", json!(p.display().to_string()));
+            }
+        }
+    });
+    u.gap(4.0);
+    u.text(&path.display().to_string(), ui::DIM);
+    u.gap(12.0);
+    u.section("На виджете");
+    let mut v = s.widget_zapret;
+    if u.check("Показывать значок Z на панели задач", &mut v) {
+        set("widget_zapret", json!(v));
+    }
+    if s.widget_zapret {
+        u.gap(4.0);
+        u.text("Рядом со значком:", ui::FG);
+        u.gap(4.0);
+        if let Some(i) = u.choice(&["вкл / выкл", "Discord и YouTube (DS ✓ YT ✓)"], Some(s.zapret_mode.min(1))) {
+            set("zapret_mode", json!(i));
+        }
+        u.gap(4.0);
+        let mut h = s.zapret_hide;
+        if u.check("Прятать, когда обход выключен", &mut h) {
+            set("zapret_hide_off", json!(h));
+        }
+        u.gap(2.0);
+        u.text("Z зелёный — обход работает, жёлтый — работает, но Discord или YouTube не открывается, красный — выключен.", ui::DIM);
+    }
 }

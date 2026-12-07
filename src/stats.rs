@@ -377,7 +377,7 @@ impl App {
     }
 
     /// Внешний IP — один раз за запуск, в фоне (повтор, если не получилось).
-    fn fetch_ext_ip(&mut self) {
+    pub(crate) fn fetch_ext_ip(&mut self) {
         if self.ext_ip.lock().unwrap().is_some() || self.ext_ip_t.map_or(false, |t| t.elapsed().as_secs() < 30) {
             return;
         }

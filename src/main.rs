@@ -190,6 +190,7 @@ struct App {
     zapret: (bool, bool),
     zapret_t: Option<Instant>,
     ext_ip_t: Option<Instant>,
+    zapret_was: bool,
     netinfo: stats::NetInfo,
     ov: overlay::Overlay,
     auto: autogame::Auto,
@@ -509,14 +510,24 @@ impl App {
         }
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
-        if self.cfg.b("widget_zapret") {
-            // запрет: Z зелёный — обход работает, красный — выключен. Места на 4 показателя — убираем Σ
+        if self.cfg.b("widget_zapret") && (self.zapret.0 || !self.cfg.b("zapret_hide_off")) {
+            // запрет: Z зелёный — обход работает, жёлтый — работает, но Discord/YouTube не открывается,
+            // красный — выключен. Места на 4 показателя — убираем Σ
             if v.len() >= 8 {
                 v.truncate(v.len() - 2);
             }
-            v.push(("Z".into(), if self.zapret.0 { C_GOOD } else { C_BAD }, true));
+            let sv = zapret::svc();
+            let broken = sv.discord == Some(false) || sv.youtube == Some(false);
+            let zc = if !self.zapret.0 { C_BAD } else if broken { C_WARN } else { C_GOOD };
+            v.push(("Z".into(), zc, true));
             let en = i18n::english();
-            v.push((match (self.zapret.0, en) { (true, false) => "вкл", (false, false) => "выкл", (true, true) => "on", _ => "off" }.into(), pal.fg, true));
+            let txt = if self.cfg.f("zapret_mode").unwrap_or(0.0) as usize == 1 {
+                let m = |o: Option<bool>| match o { Some(true) => "✓", Some(false) => "✗", None => "·" };
+                format!("DS {} YT {}", m(sv.discord), m(sv.youtube))
+            } else {
+                match (self.zapret.0, en) { (true, false) => "вкл", (false, false) => "выкл", (true, true) => "on", _ => "off" }.into()
+            };
+            v.push((txt, pal.fg, true));
         }
         // свой цвет цифр
         if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
@@ -969,6 +980,16 @@ impl App {
         self.zapret_t = Some(Instant::now());
         let procs = util::processes();
         self.zapret = (zapret::running(&procs), zapret::desk_running(&procs));
+        // Discord/YouTube — раз в минуту и сразу после включения/выключения обхода
+        if self.cfg.b("widget_zapret") || mainwin::is_open() {
+            zapret::check_services(60);
+        }
+        if self.zapret.0 != self.zapret_was {
+            self.zapret_was = self.zapret.0;
+            zapret::check_services(0);
+        }
+        // внешний IP — чтобы был готов к открытию главного окна
+        self.fetch_ext_ip();
     }
 
     fn post_form(&self, kind: usize) {
@@ -1706,6 +1727,7 @@ fn main() {
             zapret: (false, false),
             zapret_t: None,
             ext_ip_t: None,
+            zapret_was: false,
             netinfo: stats::NetInfo::default(),
             ov: overlay::Overlay::new(ov_on && ov_start),
             auto: autogame::Auto::default(),

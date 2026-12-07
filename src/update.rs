@@ -90,7 +90,7 @@ fn newer(tag: &str) -> bool {
 }
 
 /// HTTPS GET через WinHTTP (системный прокси, переадресации). `progress` — доля скачанного.
-fn http_get(url: &str, mut progress: impl FnMut(f64)) -> Result<Vec<u8>, String> {
+pub(crate) fn http_get(url: &str, mut progress: impl FnMut(f64)) -> Result<Vec<u8>, String> {
     let rest = url.strip_prefix("https://").ok_or("https only")?;
     let (host, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
     unsafe {

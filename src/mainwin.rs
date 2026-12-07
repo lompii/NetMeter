@@ -9,12 +9,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::stats::Hit;
 use crate::{ui, with_app};
 
-pub const PAGES: [&str; 9] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система"];
+pub const PAGES: [&str; 10] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система", "Zapret"];
 pub const P_OVERVIEW: usize = 0;
 pub const P_APPS: usize = 1;
 pub const P_LAN: usize = 2;
 /// вкладки настроек: P_SETTINGS + номер вкладки (0 — виджет … 5 — система)
 pub const P_SETTINGS: usize = 3;
+pub const P_ZAPRET: usize = 9;
 
 static WIN: AtomicIsize = AtomicIsize::new(0);
 static HOST: AtomicIsize = AtomicIsize::new(0);
@@ -73,6 +74,7 @@ pub fn create(page: usize) {
             P_OVERVIEW => { with_app(|a| a.open_stats()); }
             P_APPS => crate::apps::open_window(),
             P_LAN => crate::lan::open_window(),
+            P_ZAPRET => crate::settings::open(4),
             _ => crate::settings::open(page - P_SETTINGS),
         }
         return;
@@ -185,6 +187,14 @@ pub fn create(page: usize) {
             P_LAN => {
                 u.section("Кто в моей сети");
                 crate::lan::page(u, &mut lan, false);
+            }
+            P_ZAPRET => {
+                let Some(snap) = crate::settings::snap() else { u.skip(); return true };
+                crate::settings::zapret_body(u, &snap);
+                if crate::zapret::dl().running || crate::zapret::svc().busy {
+                    u.set_tick(200); // прогресс скачивания и проверки
+                    fast = true;
+                }
             }
             _ => {
                 let Some(snap) = crate::settings::snap() else { u.skip(); return true };

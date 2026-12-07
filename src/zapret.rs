@@ -50,3 +50,107 @@ pub fn pick(owner: windows_sys::Win32::Foundation::HWND) -> Option<PathBuf> {
         (GetOpenFileNameW(&mut of) != 0).then(|| PathBuf::from(from_w(&buf)))
     }
 }
+
+// ---------------------------------------------------------------- доступность Discord и YouTube
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Открываются ли Discord и YouTube: None — ещё не проверяли / проверяем.
+#[derive(Clone, Default)]
+pub struct Svc {
+    pub discord: Option<bool>,
+    pub youtube: Option<bool>,
+    pub busy: bool,
+    pub at: Option<Instant>,
+}
+
+static SVC: Mutex<Svc> = Mutex::new(Svc { discord: None, youtube: None, busy: false, at: None });
+
+pub fn svc() -> Svc {
+    SVC.lock().unwrap().clone()
+}
+
+/// Проверить в фоне (не чаще раза в `every` секунд; 0 — сейчас).
+pub fn check_services(every: u64) {
+    {
+        let mut g = SVC.lock().unwrap();
+        if g.busy || g.at.map_or(false, |t| t.elapsed().as_secs() < every) {
+            return;
+        }
+        g.busy = true;
+        g.at = Some(Instant::now());
+    }
+    std::thread::spawn(|| {
+        // при блокировке соединение рвётся или виснет на TLS — тогда ответа нет вовсе
+        let d = crate::net::https_get("discord.com", "/api/v9/gateway").is_some();
+        let y = crate::net::https_get("www.youtube.com", "/generate_204").is_some();
+        let mut g = SVC.lock().unwrap();
+        g.discord = Some(d);
+        g.youtube = Some(y);
+        g.busy = false;
+        g.at = Some(Instant::now());
+    });
+}
+
+// ---------------------------------------------------------------- скачать Zapret Desk в один клик
+
+#[derive(Clone, Default)]
+pub struct Dl {
+    pub running: bool,
+    pub progress: f64,
+    pub error: String,
+    pub done: Option<PathBuf>,
+}
+
+static DL: Mutex<Dl> = Mutex::new(Dl { running: false, progress: 0.0, error: String::new(), done: None });
+
+pub fn dl() -> Dl {
+    DL.lock().unwrap().clone()
+}
+
+const URLS: [&str; 2] = [
+    "https://raw.githubusercontent.com/lompii/NetMeter/main/extras/ZapretDesk.exe",
+    "https://github.com/lompii/NetMeter/raw/main/extras/ZapretDesk.exe",
+];
+
+/// Скачать Zapret Desk с GitHub на рабочий стол.
+pub fn download() {
+    {
+        let mut g = DL.lock().unwrap();
+        if g.running {
+            return;
+        }
+        *g = Dl { running: true, ..Default::default() };
+    }
+    std::thread::spawn(|| {
+        let mut last = String::new();
+        let mut data = None;
+        for u in URLS {
+            match crate::update::http_get(u, |p| DL.lock().unwrap().progress = p) {
+                // настоящая программа Windows, а не страница с ошибкой
+                Ok(b) if b.len() > 100_000 && b.starts_with(b"MZ") => {
+                    data = Some(b);
+                    break;
+                }
+                Ok(_) => last = "скачался не тот файл".into(),
+                Err(e) => last = e,
+            }
+        }
+        let res = data.ok_or(last).and_then(|b| {
+            let dir = desktop_dir().ok_or("не нашёл рабочий стол")?;
+            let path = dir.join("ZapretDesk.exe");
+            std::fs::write(&path, b).map_err(|e| e.to_string())?;
+            Ok(path)
+        });
+        let mut g = DL.lock().unwrap();
+        g.running = false;
+        match res {
+            Ok(p) => {
+                g.progress = 1.0;
+                g.done = Some(p);
+            }
+            Err(e) => g.error = e,
+        }
+    });
+}
