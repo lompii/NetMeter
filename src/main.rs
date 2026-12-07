@@ -227,16 +227,23 @@ impl App {
                 }
             }
             // скин «Крупный» — шрифт больше; свой шрифт — из настроек
-            let pt = if self.cfg.s("skin") == "big" { 10.5 } else { 9.0 };
+            let skin = self.skin();
+            // HUD — крупнее, как на макете
+            let pt = if skin == "big" || (style::get().key == "hud" && skin.is_empty()) { 10.5 } else { 9.0 };
             let px = -((pt * self.scale * 96.0 / 72.0).round() as i32);
             let px_sym = -((15.0 * self.scale * 96.0 / 72.0).round() as i32);
             let face = self.cfg.s("widget_font");
             let (f_norm, f_bold, wb) = if face.is_empty() {
-                ("Segoe UI".to_string(), "Segoe UI Semibold".to_string(), 600)
+                // шрифт виджета — от интерфейса: неон и терминал — моноширинный, HUD — Bahnschrift
+                match style::get().key {
+                    "neon" | "terminal" => ("Consolas".to_string(), "Consolas".to_string(), 700),
+                    "hud" => ("Bahnschrift".to_string(), "Bahnschrift SemiBold".to_string(), 700),
+                    _ => ("Segoe UI".to_string(), "Segoe UI Semibold".to_string(), 600),
+                }
             } else {
                 (face.clone(), face, 700)
             };
-            let minimal = self.cfg.s("skin") == "minimal";
+            let minimal = skin == "minimal";
             self.font_sym = CreateFontW(px_sym, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w("Segoe UI Symbol").as_ptr());
             self.font = CreateFontW(px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, w(&f_norm).as_ptr());
             self.font_b = CreateFontW(px, 0, 0, 0, if minimal { 400 } else { wb }, 0, 0, 0, 1, 0, 0, 4, 0, w(&f_bold).as_ptr());
@@ -247,8 +254,15 @@ impl App {
             self.line_h = tm.tmHeight;
             self.col_icon = ["↓", "↑", "●", "Σ"].iter().map(|t| text_w(dc, t)).max().unwrap_or(10);
             self.col_val = ["999.9 Кбит/с", "999 Мбит/с", "нет ответа", "999.9 ГБ", "999.9 КБ/с"]
-                .iter().map(|t| text_w(dc, &i18n::tr(t))).max().unwrap_or(60);
+                .iter().map(|t| {
+                    let t = i18n::tr(t);
+                    // HUD пишет единицы заглавными — они шире
+                    if style::get().key == "hud" { text_w(dc, &t.to_uppercase()) } else { text_w(dc, &t) }
+                }).max().unwrap_or(60);
             self.sym_w = 0;
+            if self.hud_bar() {
+                self.sym_w = self.s(6.0); // место под полоску HUD слева
+            }
             if self.theme.festive() {
                 SelectObject(dc, self.font_sym);
                 self.sym_w = text_w(dc, self.theme.sym) + self.s(5.0);
@@ -524,6 +538,35 @@ impl App {
         }
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
+        // цвета значков — от интерфейса (как на макетах); на светлой панели — обычные тёмные
+        if !self.light && !style::is_old() && !self.theme.festive() {
+            let st = style::get();
+            let (d, u, sg) = match st.key {
+                "graphite" => (st.accent, 0xffb36b, 0x9aa0a6),
+                "neon" => (0x00e5ff, 0xff2bd6, 0xa85cff),
+                "hud" => (st.accent, 0xa6adb7, 0xa6adb7),
+                "terminal" => (0x89ddff, 0xff9e64, 0xbb9af7),
+                _ => (0, 0, 0),
+            };
+            if d != 0 {
+                let rgb = |c: u32| Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
+                for it in v.iter_mut() {
+                    match it.0.as_str() {
+                        "↓" => it.1 = rgb(d),
+                        "↑" => it.1 = rgb(u),
+                        "Σ" if it.1 .0 == pal.dim.0 && it.1 .1 == pal.dim.1 => it.1 = rgb(sg),
+                        _ => {}
+                    }
+                }
+            }
+            if st.key == "hud" {
+                for (i, it) in v.iter_mut().enumerate() {
+                    if i % 2 == 1 {
+                        it.0 = i18n::tr(&it.0).to_uppercase();
+                    }
+                }
+            }
+        }
         // свой цвет цифр
         if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
             let c = Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
@@ -534,7 +577,7 @@ impl App {
             }
         }
         // «Минимализм»: значки приглушённые, цветным остаётся только пинг
-        if self.cfg.s("skin") == "minimal" {
+        if self.skin() == "minimal" {
             for (i, it) in v.iter_mut().enumerate() {
                 if i % 2 == 0 && it.0 != "●" {
                     it.1 = pal.dim;
@@ -595,6 +638,17 @@ impl App {
             if self.zw > 0 {
                 self.draw_zapret(dc, w_ - self.s(6.0) - self.zw + self.s(10.0), &mut runs, &mut neon);
             }
+            if self.hud_bar() {
+                // HUD: полоска цвета интерфейса слева
+                let r = RECT { left: self.s(3.0), top: self.s(2.0), right: self.s(3.0) + self.s(3.0), bottom: h_ - self.s(2.0) };
+                let br = CreateSolidBrush(0x00FF_FFFF);
+                FillRect(dc, &r, br);
+                DeleteObject(br);
+                let a = style::get().accent;
+                let c = Rgb((a >> 16) as u8, (a >> 8) as u8, a as u8);
+                runs.push((r, c));
+                neon.push((c, c));
+            }
             if self.theme.festive() {
                 // символ темы слева: ❄ ✿ ☀ ☂
                 SelectObject(dc, self.font_sym);
@@ -613,7 +667,7 @@ impl App {
             GdiFlush();
 
             let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w_ * h_) as usize);
-            let skin = self.cfg.s("skin");
+            let skin = self.skin();
             // RGB: цвет бежит по виджету слева направо и меняется со временем
             let phase = if skin == "rgb" {
                 (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) % 6000) as f64 / 6000.0
@@ -817,6 +871,10 @@ impl App {
             unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
             self.post_form(ID_STATS);
         }
+        // виджет — в стиле нового интерфейса: шрифт, цвета, неон / полоска HUD
+        self.make_fonts();
+        self.place();
+        self.render();
     }
 
     fn set_language(&mut self, en: bool) {
@@ -970,6 +1028,20 @@ impl App {
     }
 
     /// Окна открываем уже после того, как закончилась обработка меню.
+    /// Скин виджета: выбранный в настройках, а если «Обычный» — от интерфейса (Неон — неоновый).
+    fn skin(&self) -> String {
+        let s = self.cfg.s("skin");
+        if s.is_empty() && !self.light && style::get().key == "neon" {
+            return "neon".into();
+        }
+        s.to_string()
+    }
+
+    /// Полоска цвета интерфейса слева у виджета (HUD).
+    fn hud_bar(&self) -> bool {
+        style::get().key == "hud" && self.cfg.s("skin").is_empty()
+    }
+
     /// Показывать ли колонку zapret на виджете.
     fn zapret_shown(&self) -> bool {
         self.cfg.b("widget_zapret") && (self.zapret.0 || !self.cfg.b("zapret_hide_off"))
@@ -1559,7 +1631,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // RGB-скин переливается плавно (~12 кадров в секунду)
                         thread_local!(static N: std::cell::Cell<u32> = std::cell::Cell::new(0));
                         let n = N.with(|n| { n.set(n.get().wrapping_add(1)); n.get() });
-                        if n % 2 == 0 && a.cfg.s("skin") == "rgb" && !a.hidden {
+                        if n % 2 == 0 && a.skin() == "rgb" && !a.hidden {
                             a.render();
                         }
                     });
