@@ -90,6 +90,11 @@ pub fn create(page: usize) {
     let mut lan = crate::lan::LanPage::default();
     let mut banner: Option<crate::banner::Banner> = None;
     let mut last_h = 0i32;
+    // подсветка пунктов меню при наведении (0…1) и когда кадр был в прошлый раз
+    let mut glow = vec![0.0f64; PAGES.len() + 1];
+    let mut glow_t = std::time::Instant::now();
+    let mut fast = false;
+    let base_tick = if festive { 80 } else { 1000 };
     let sc0 = ui::scale();
     let ow0 = with_app(|a| a.overview_size().0).unwrap_or((928.0 * sc0) as i32);
     let width = ((200.0 * sc0 + ow0 as f64 + 32.0 * sc0) / sc0).max(1000.0);
@@ -114,7 +119,38 @@ pub fn create(page: usize) {
         let Some((ow, oh)) = with_app(|a| a.overview_size()) else { u.skip(); return true };
         let nav_min = s(150.0) + PAGES.len() as i32 * s(38.0) + s(110.0);
         let nav_h = nav_min.max(oh + 2 * pad).max(last_h - ban);
-        let Some(nav_hit) = with_app(|a| u.canvas(|dc| a.side_nav_into(dc, 0, ban, side, nav_h, page, &PAGES))) else {
+        // наведение: какой пункт под мышью — тот плавно загорается, остальные гаснут
+        let ih = s(34.0);
+        let top0 = ban + s(18.0) + s(44.0);
+        let hover = u.mouse().and_then(|(mx, my)| {
+            if mx < s(10.0) || mx >= side - s(10.0) {
+                return None;
+            }
+            let i = (my - top0).div_euclid(ih + s(4.0));
+            if my >= top0 && (i as usize) < PAGES.len() && (my - top0) % (ih + s(4.0)) < ih {
+                return Some(i as usize);
+            }
+            let ey = ban + nav_h - s(48.0);
+            (my >= ey && my < ey + ih).then_some(PAGES.len())
+        });
+        let dt = glow_t.elapsed().as_secs_f64().min(0.1);
+        glow_t = std::time::Instant::now();
+        let mut moving = false;
+        for (i, g) in glow.iter_mut().enumerate() {
+            let target = if hover == Some(i) { 1.0 } else { 0.0 };
+            let speed = if target > *g { 9.0 } else { 5.0 }; // загорается быстро, гаснет мягче
+            let ng = if target > *g { (*g + speed * dt).min(1.0) } else { (*g - speed * dt).max(0.0) };
+            if (ng - target).abs() > 0.001 {
+                moving = true;
+            }
+            *g = ng;
+        }
+        if moving != fast {
+            fast = moving;
+            u.set_tick(if moving { 16 } else { base_tick });
+        }
+        let gl = glow.clone();
+        let Some(nav_hit) = with_app(|a| u.canvas(|dc| a.side_nav_into(dc, 0, ban, side, nav_h, page, &PAGES, &gl))) else {
             u.skip();
             return true;
         };

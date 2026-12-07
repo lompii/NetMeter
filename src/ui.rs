@@ -11,10 +11,12 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::util::w;
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub const FG: u32 = 0xf2f2f2;
 pub const DIM: u32 = 0x9a9a9a;
@@ -308,6 +310,18 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 b.1
             }) as LRESULT
         }
+        WM_MOUSEMOVE => {
+            // наведение: перерисовать (подсветка) и узнать, когда мышь уйдёт из окна
+            let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE,
+                                          hwndTrack: hwnd, dwHoverTime: 0 };
+            TrackMouseEvent(&mut t);
+            invalidate(hwnd);
+            0
+        }
+        WM_MOUSELEAVE => {
+            invalidate(hwnd);
+            0
+        }
         WM_KEYDOWN if wp == VK_ESCAPE as usize => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             0
@@ -554,6 +568,24 @@ impl Ui {
             }
         }
         hit
+    }
+
+    /// Где мышь (координаты окна), если она над этим окном.
+    pub fn mouse(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            if WindowFromPoint(pt) != self.hwnd {
+                return None;
+            }
+            ScreenToClient(self.hwnd, &mut pt);
+            Some((pt.x, pt.y))
+        }
+    }
+
+    /// Сменить частоту перерисовки (быстро — пока идёт анимация).
+    pub fn set_tick(&self, ms: u32) {
+        unsafe { SetTimer(self.hwnd, 1, ms, None) };
     }
 
     pub fn pad(&self) -> i32 {
