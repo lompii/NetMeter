@@ -82,6 +82,14 @@ fn replace_whole(s: &str, from: &str, to: &str) -> String {
 }
 
 const PAIRS: &[(&str, &str)] = &[
+    // ---- главное окно (страницы) и zapret
+    ("Обход блокировок работает (winws запущен).", "Bypass is running (winws started)."),
+    ("Обход блокировок выключен (winws не запущен).", "Bypass is off (winws not running)."),
+    ("Zapret Desk не найден — укажите, где он лежит.", "Zapret Desk not found — choose where it is."),
+    ("Zapret Desk уже открыт — показать", "Zapret Desk is open — show"), ("Открыть Zapret Desk", "Open Zapret Desk"),
+    ("Указать Zapret Desk…", "Choose Zapret Desk…"), ("Показывать на виджете (Z)", "Show on widget (Z)"),
+    ("Запрет (Z) — работает ли обход блокировок zapret", "Zapret (Z) — is the zapret bypass running"),
+    ("Сезонные темы добавляют праздничную шапку, «Светлая» и «Своя» меняют цвета окон.", "Seasonal themes add a festive header, Light and Custom change window colors."),
     // ---- единицы
     ("Кбит/с", "Kbps"), ("Мбит/с", "Mbps"), ("Гбит/с", "Gbps"), ("бит/с", "bps"),
     ("КБ/с", "KB/s"), ("МБ/с", "MB/s"), ("ГБ/с", "GB/s"), ("Б/с", "B/s"),

@@ -101,7 +101,7 @@ pub(crate) fn snap() -> Option<Snap> {
             ov_style: a.cfg.s("ov_style"),
             ov_opacity: a.cfg.f("ov_opacity").unwrap_or(1.0),
             lan_watch: a.cfg.b("lan_watch"),
-            ui_style: a.cfg.s("ui_style"),
+            ui_style: crate::style::get().key.to_string(),
         }
     })
 }

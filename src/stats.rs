@@ -297,6 +297,11 @@ fn pf(x: f64, y: f64) -> gp::PointF {
 
 impl App {
     pub fn open_stats(&mut self) {
+        if !crate::style::is_old() {
+            // новые интерфейсы — всё в главном окне со страницами
+            crate::mainwin::open(crate::mainwin::P_OVERVIEW);
+            return;
+        }
         unsafe {
             if let Some(s) = &self.stats {
                 ShowWindow(s.hwnd, SW_RESTORE);

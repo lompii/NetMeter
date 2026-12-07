@@ -514,7 +514,8 @@ impl App {
                 v.truncate(v.len() - 2);
             }
             v.push(("Z".into(), if self.zapret.0 { C_GOOD } else { C_BAD }, true));
-            v.push((if self.zapret.0 { "вкл".into() } else { "выкл".into() }, pal.fg, true));
+            let en = i18n::english();
+            v.push((match (self.zapret.0, en) { (true, false) => "вкл", (false, false) => "выкл", (true, true) => "on", _ => "off" }.into(), pal.fg, true));
         }
         // свой цвет цифр
         if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
@@ -970,6 +971,7 @@ impl App {
     }
 
     fn post_form(&self, kind: usize) {
+        mainwin::set_host(self.hwnd);
         unsafe { PostMessageW(self.hwnd, WM_APP_FORM, kind, 0) };
     }
 
