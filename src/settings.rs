@@ -45,6 +45,7 @@ struct Snap {
     ov_style: String,
     ov_opacity: f64,
     lan_watch: bool,
+    ui_style: String,
 }
 
 fn snap() -> Option<Snap> {
@@ -94,6 +95,7 @@ fn snap() -> Option<Snap> {
             ov_style: a.cfg.s("ov_style"),
             ov_opacity: a.cfg.f("ov_opacity").unwrap_or(1.0),
             lan_watch: a.cfg.b("lan_watch"),
+            ui_style: a.cfg.s("ui_style"),
         }
     })
 }
@@ -121,7 +123,7 @@ fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
     }
 }
 
-const TABS: [&str; 5] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Система"];
+const TABS: [&str; 6] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система"];
 const POS: [(&str, &str); 5] = [("tl", "↖ Слева сверху"), ("tc", "↑ Сверху"), ("tr", "↗ Справа сверху"),
                                 ("bl", "↙ Слева снизу"), ("br", "↘ Справа снизу")];
 const SKINS: [(&str, &str); 5] = [("", "Обычный"), ("neon", "Неон"), ("minimal", "Минимализм"), ("rgb", "RGB"), ("big", "Крупный")];
@@ -141,7 +143,8 @@ const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
 pub fn open(tab: usize) {
     let mut tab = tab.min(TABS.len() - 1);
-    ui::open("NetMeter — настройки", 500.0, 1000, Box::new(move |u| {
+    let mut reopen = false;
+    ui::open("NetMeter — настройки", 580.0, 1000, Box::new(move |u| {
         let Some(s) = snap() else { u.skip(); return true };
         if let Some(t) = u.tabs(&TABS, tab) {
             tab = t;
@@ -266,6 +269,15 @@ pub fn open(tab: usize) {
                         with_app(|a| a.set_target(&addr));
                     }
                 }
+                u.gap(10.0);
+                u.text("Другое:", ui::FG);
+                u.gap(4.0);
+                let other = [("8.8.8.8", "Google DNS 8.8.8.8"), ("1.1.1.1", "Cloudflare 1.1.1.1")];
+                let ol: Vec<&str> = other.iter().map(|x| x.1).collect();
+                if let Some(i) = u.choice(&ol, other.iter().position(|x| x.0 == s.target)) {
+                    let t = other[i].0;
+                    with_app(|a| a.set_target(t));
+                }
                 u.gap(12.0);
                 u.row(|u| {
                     if u.button("Найти сервер GTA 5 RP…", false) {
@@ -372,7 +384,27 @@ pub fn open(tab: usize) {
             }
             // ---------------- Оформление ----------------
             3 => {
+                u.section("Интерфейс");
+                u.text("Как выглядят окна NetMeter: статистика, настройки, меню.", ui::DIM);
+                u.gap(4.0);
+                let sl: Vec<&str> = crate::style::STYLES.iter().map(|x| x.label).collect();
+                if let Some(i) = u.choice(&sl, crate::style::STYLES.iter().position(|x| x.key == s.ui_style)) {
+                    with_app(|a| a.set_style(crate::style::STYLES[i].key));
+                    reopen = true;
+                }
+                if !s.ui_style.is_empty() {
+                    u.gap(4.0);
+                    if u.button("Вернуть старый интерфейс", false) {
+                        with_app(|a| a.set_style(""));
+                        reopen = true;
+                    }
+                }
+                u.gap(12.0);
                 u.section("Тема");
+                if !s.ui_style.is_empty() {
+                    u.text("Тема меняет значок на виджете и иконку. Цвета окон задаёт интерфейс выше.", ui::DIM);
+                    u.gap(4.0);
+                }
                 let mut labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
                 labels.push("Своя");
                 let sel = if s.theme == "custom" { Some(THEMES.len()) } else { THEMES.iter().position(|t| t.key == s.theme) };
@@ -424,6 +456,26 @@ pub fn open(tab: usize) {
                     });
                 }
             }
+            // ---------------- Инструменты ----------------
+            4 => {
+                u.section("Инструменты");
+                u.text("Раньше были в меню по правому клику.", ui::DIM);
+                u.gap(6.0);
+                for (id, label, hint) in [
+                    (crate::ID_SPEEDTEST, "Тест скорости", "через Cloudflare, ~15 сек"),
+                    (crate::ID_APPS, "Трафик по программам", "кто сколько скачал"),
+                    (crate::ID_LAN, "Кто в моей сети", "устройства домашнего Wi-Fi"),
+                    (crate::ID_T_DNS, "Сбросить кэш DNS", "если сайты не открываются"),
+                    (crate::ID_T_IP, "Скопировать внешний IP", "сразу в буфер обмена"),
+                    (crate::ID_T_NETSET, "Параметры сети Windows", "системные настройки"),
+                    (crate::ID_T_NCPA, "Сетевые подключения", "адаптеры"),
+                    (crate::ID_T_DATA, "Открыть папку с настройками", "%APPDATA%\\NetMeter"),
+                ] {
+                    if u.list_row(label, hint, ui::FG, false) {
+                        with_app(|a| a.command(id, &[]));
+                    }
+                }
+            }
             // ---------------- Система ----------------
             _ => {
                 u.section("Запуск");
@@ -455,6 +507,12 @@ pub fn open(tab: usize) {
                     None => {}
                 }
                 u.text("Когда трафик за месяц подходит к лимиту, Σ на виджете становится оранжевым, а потом красным.", ui::DIM);
+                u.gap(12.0);
+                u.section("Меню по правому клику");
+                let mut fm = with_app(|a| a.cfg.b("full_menu")).unwrap_or(false);
+                if u.check("Полное меню, как раньше (сервер пинга, оверлей, инструменты)", &mut fm) {
+                    set("full_menu", json!(fm));
+                }
                 u.gap(12.0);
                 u.section("Кто в моей сети");
                 let mut v = s.lan_watch;
@@ -513,6 +571,11 @@ pub fn open(tab: usize) {
                 keep = false;
             }
         });
+        if reopen {
+            // шрифты окна — от интерфейса: открываем настройки заново уже в новом виде
+            with_app(|a| a.post_form(crate::ID_SETTINGS_LOOK));
+            return false;
+        }
         keep
     }));
 }

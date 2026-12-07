@@ -94,6 +94,7 @@ pub enum Hit {
     ResetStats,
     FlushDns,
     Apps,
+    Settings,
 }
 
 pub struct StatsWin {
@@ -140,8 +141,8 @@ impl Default for NetInfo {
 fn font(px_pt: f64, scale: f64, bold: bool) -> HFONT {
     unsafe {
         let px = -((px_pt * scale * 96.0 / 72.0).round() as i32);
-        let face = if bold { "Segoe UI Semibold" } else { "Segoe UI" };
-        CreateFontW(px, 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr())
+        let face = crate::style::face(bold);
+        CreateFontW(px, 0, 0, 0, crate::style::weight(bold), 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr())
     }
 }
 
@@ -354,7 +355,8 @@ impl App {
             let dark: BOOL = (!crate::theme::light()) as BOOL;
             DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4); // тёмный заголовок
             crate::ui::set_icon(hwnd, self.theme.icon);
-            let banner = if self.theme.festive() {
+            let wt = self.wt();
+            let banner = if wt.festive() {
                 SetTimer(hwnd, 2, 40, None); // анимация шапки — 25 кадров/с
                 Some(crate::banner::Banner::new(self.theme.key, cw, self.s(64.0), self.scale))
             } else {
@@ -436,7 +438,7 @@ impl App {
         let gh = s(90.0);
         let head = cpy + lhb + s(4.0);
         M {
-            ban: if self.theme.festive() { s(64.0) } else { 0 },
+            ban: if self.wt().festive() { s(64.0) } else { 0 },
             lh, lhb, big, mid, sm, btn, pad, gap, cpx, cpy, gw, gh,
             ping_h: head + big.max(2 * lh) + s(6.0) + gh + sm + cpy,
             speed_h: head + mid + s(6.0) + gh + sm + cpy,
@@ -451,7 +453,7 @@ impl App {
     fn layout_size(&self, p: &Pen) -> (i32, i32) {
         let m = self.metrics(p);
         let col = m.gw + 2 * m.cpx;
-        let left = m.ping_h + m.speed_h + m.reg_h + 3 * m.gap;
+        let left = m.ping_h + m.speed_h + m.reg_h + 3 * m.gap + m.btn;
         let right = m.traf_h + m.days_h + m.net_h + 3 * m.gap + m.btn;
         (m.pad * 2 + col * 2 + m.gap, m.ban + m.pad * 2 + left.max(right))
     }
@@ -488,7 +490,7 @@ impl App {
             SetBkMode(mem, TRANSPARENT as i32);
             let hits = {
                 let p = Pen { dc: mem, fonts: &sw.fonts };
-                p.fill(0, 0, cw, ch, self.theme.bg);
+                p.fill(0, 0, cw, ch, self.wt().bg);
                 self.draw_all(&p)
             };
             BitBlt(hdc, 0, ban, cw, ch - ban, mem, 0, ban, SRCCOPY);
@@ -512,14 +514,15 @@ impl App {
         let d = today();
         let g = Gfx::new(p.dc);
 
-        let th = self.theme;
+        let th = self.wt();
         let card = |x: i32, y: i32, h: i32, title: &str| -> i32 {
             p.fill(x, y, x + col_w, y + h, th.card);
             let maxw = col_w - 2 * m.cpx;
             if th.festive() {
                 p.clip(x + m.cpx, y + m.cpy, &format!("{} {title}", th.sym), F::Bold, th.title, maxw);
             } else {
-                p.clip(x + m.cpx, y + m.cpy, title, F::Bold, DIM, maxw);
+                let t = crate::style::title(&crate::i18n::tr(title));
+                p.clip(x + m.cpx, y + m.cpy, &t, F::Bold, if crate::style::is_old() { DIM } else { crate::style::accent() }, maxw);
             }
             y + m.cpy + m.lhb + s(4.0)
         };
@@ -784,7 +787,7 @@ impl App {
         let bt = "Тест скорости";
         let btw = p.tw(F::Bold, bt) + s(24.0);
         let bty = ry + (row_h - m.btn) / 2;
-        p.fill(x0, bty, x0 + btw, bty + m.btn, if st.running { C_BTN_GREEN_OFF } else { C_BTN_GREEN });
+        p.fill(x0, bty, x0 + btw, bty + m.btn, if st.running { C_BTN_GREEN_OFF } else if crate::style::is_old() { C_BTN_GREEN } else { crate::style::primary() });
         p.text(x0 + btw / 2, bty + (m.btn - m.lhb) / 2, bt, F::Bold, if st.running { DIM } else { 0xfffffe }, 2);
         if !st.running {
             hits.push((RECT { left: x0, top: bty, right: x0 + btw, bottom: bty + m.btn }, Hit::SpeedTest));
@@ -815,6 +818,16 @@ impl App {
         y += m.net_h + m.gap;
 
         // ---------------- нижние кнопки ----------------
+        {
+            // «⚙ Настройки» — слева внизу, под серверами CS2
+            let t = "⚙ Настройки";
+            let tw = p.tw(F::Bold, t) + s(24.0);
+            let col = if crate::style::is_old() { 0x2e7d32 } else { crate::style::primary() };
+            let yb = m.ban + m.pad + m.ping_h + m.speed_h + m.reg_h + 3 * m.gap;
+            p.fill(xl, yb, xl + tw, yb + m.btn, col);
+            p.text(xl + tw / 2, yb + (m.btn - m.lhb) / 2, t, F::Bold, 0xfffffe, 2);
+            hits.push((RECT { left: xl, top: yb, right: xl + tw, bottom: yb + m.btn }, Hit::Settings));
+        }
         let mut bx = xr + col_w;
         for (t, hit) in [("Закрыть NetMeter", Hit::CloseApp), ("Сбросить статистику", Hit::ResetStats),
                          ("Сбросить DNS", Hit::FlushDns)] {
@@ -905,6 +918,7 @@ fn on_click(hwnd: HWND, hit: Hit) {
             with_app(|a| a.set_target(&code));
         }
         Hit::Apps => crate::apps::open_window(),
+        Hit::Settings => { with_app(|a| a.post_form(crate::ID_SETTINGS)); }
         Hit::Limit => {
             let cur = with_app(|a| a.cfg.f("month_limit_gb").unwrap_or(0.0)).unwrap_or(0.0);
             if let Some(v) = limit_menu(hwnd, cur) {

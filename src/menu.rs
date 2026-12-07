@@ -70,8 +70,8 @@ pub fn begin(t: &'static Theme, sc: f64) {
     ST.with(|s| {
         *s.borrow_mut() = Some(Style {
             items: Vec::new(),
-            font: mkfont(9.5, sc, "Segoe UI", 400),
-            font_b: mkfont(9.5, sc, "Segoe UI Semibold", 600),
+            font: mkfont(9.5, sc, crate::style::face(false), 400),
+            font_b: mkfont(9.5, sc, crate::style::face(true), crate::style::weight(true)),
             font_sym: mkfont(9.0, sc, "Segoe UI Symbol", 400),
             bg: t.m_bg, fg: t.m_fg, hover: t.m_hover, line: t.m_line, acc: t.m_acc, title: t.title,
             sym_col: t.sym_col, sym: if t.sym.is_empty() { "" } else { t.sym }, key: t.key, sc, phase: 0,

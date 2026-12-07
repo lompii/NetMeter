@@ -11,6 +11,8 @@ mod util;
 #[allow(dead_code)]
 mod theme;
 mod i18n;
+#[allow(dead_code)]
+mod style;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

@@ -18,6 +18,7 @@ mod i18n;
 mod apps;
 mod update;
 mod transfer;
+mod style;
 mod hw;
 mod lan;
 mod settings;
@@ -95,6 +96,7 @@ const ID_OV_ON: usize = 400;
 const ID_AUTO: usize = 480;
 const ID_SETTINGS: usize = 481;
 const ID_SETTINGS_OV: usize = 483;
+const ID_SETTINGS_LOOK: usize = 484;
 const ID_WIDGET_PING: usize = 482;
 const ID_THEME: usize = 460; // + индекс в THEMES
 const ID_THEME_DATE: usize = 470;
@@ -753,14 +755,33 @@ impl App {
     fn set_theme(&mut self, key: &str) {
         self.cfg.set("theme", json!(key));
         self.theme = theme::get(key);
-        theme::set_light(theme::is_light(self.theme.bg));
-        ui::set_palette(self.theme.bg, self.theme.card, self.theme.btn, self.theme.icon);
+        let wt = self.wt();
+        theme::set_light(theme::is_light(wt.bg));
+        ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
         self.make_fonts();
         self.place();
         self.update_shortcut(false);
         if let Some(s) = self.stats.as_ref() {
             // окно статистики переоткрываем в новой теме
             unsafe { PostMessageW(s.hwnd, WM_CLOSE, 0, 0) };
+            self.post_form(ID_STATS);
+        }
+    }
+
+    /// Цвета окон и меню: от выбранного интерфейса, у старого — от темы.
+    fn wt(&self) -> &'static theme::Theme {
+        style::get().theme.as_ref().unwrap_or(self.theme)
+    }
+
+    /// Сменить интерфейс окон (старый или один из новых).
+    fn set_style(&mut self, key: &str) {
+        self.cfg.set("ui_style", json!(key));
+        style::set(key);
+        let wt = self.wt();
+        theme::set_light(theme::is_light(wt.bg));
+        ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
+        if let Some(st) = self.stats.as_ref() {
+            unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
             self.post_form(ID_STATS);
         }
     }
@@ -809,7 +830,7 @@ impl App {
         let pops = p.pops.clone();
         let regions = p.regions.clone();
         drop(p);
-        menu::begin(self.theme, self.scale);
+        menu::begin(self.wt(), self.scale);
 
         let m = menu::create();
         menu::banner(m);
@@ -819,6 +840,16 @@ impl App {
         }
         menu::item(m, ID_STATS, "Статистика и графики", false);
         menu::item(m, ID_APPS, "Трафик по программам", false);
+        menu::sep(m);
+        menu::item(m, ID_SETTINGS, "⚙ Настройки…", false);
+        menu::sep(m);
+        menu::item(m, ID_EXIT, "Выход", false);
+        let customs = self.cfg.custom_targets();
+        if !self.cfg.b("full_menu") {
+            // короткое меню: всё остальное — в окне настроек
+            return (m, customs, self.hwnd);
+        }
+        menu::sep(m);
         menu::item(m, ID_SPEEDTEST, "Тест скорости", false);
         menu::sep(m);
 
@@ -1396,6 +1427,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_STATS => { with_app(|a| a.open_stats()); }
                 ID_SETTINGS => settings::open(0),
                 ID_SETTINGS_OV => settings::open(2),
+                ID_SETTINGS_LOOK => settings::open(3),
                 _ => {}
             }
             0
@@ -1570,9 +1602,11 @@ fn main() {
         }
         i18n::init(&cfg.s("lang"));
         theme::set_custom(cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32), cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
+        style::set(&cfg.s("ui_style"));
         let theme_now = theme::get(&cfg.s("theme"));
-        theme::set_light(theme::is_light(theme_now.bg));
-        ui::set_palette(theme_now.bg, theme_now.card, theme_now.btn, theme_now.icon);
+        let wt = style::get().theme.as_ref().unwrap_or(theme_now);
+        theme::set_light(theme::is_light(wt.bg));
+        ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
         let target = { let t = cfg.s("target"); if t.is_empty() { "sto".to_string() } else { t } };
         let mut app = App {
             hwnd,

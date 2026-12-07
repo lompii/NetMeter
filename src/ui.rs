@@ -106,8 +106,8 @@ pub fn scale() -> f64 {
 fn mkfont(pt: f64, bold: bool) -> HFONT {
     unsafe {
         let px = -((pt * scale() * 96.0 / 72.0).round() as i32);
-        let face = if bold { "Segoe UI Semibold" } else { "Segoe UI" };
-        CreateFontW(px, 0, 0, 0, if bold { 600 } else { 400 }, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr())
+        let face = crate::style::face(bold);
+        CreateFontW(px, 0, 0, 0, crate::style::weight(bold), 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr())
     }
 }
 
@@ -489,7 +489,7 @@ impl Ui {
             }
             let (x, y) = self.place(bw, bh);
             let on = sel == Some(i);
-            self.fill(x, y, x + bw, y + bh, if on { GREEN } else { btn() });
+            self.fill(x, y, x + bw, y + bh, if on { crate::style::primary() } else { btn() });
             self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, o, Font::Norm, if on { ON_ACC } else { FG });
             if self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh }) {
                 hit = Some(i);
@@ -518,7 +518,7 @@ impl Ui {
             }
             self.draw(x + (w - tw) / 2, y + self.s(5.0), o, Font::Bold, if on { FG } else { DIM });
             if on {
-                self.fill(x, y + h - self.s(3.0), x + w, y + h, ACCENT);
+                self.fill(x, y + h - self.s(3.0), x + w, y + h, crate::style::accent());
             }
             if self.clicked(RECT { left: x, top: y, right: x + w, bottom: y + h }) {
                 hit = Some(i);
@@ -532,7 +532,8 @@ impl Ui {
 
     /// Заголовок раздела.
     pub fn section(&mut self, title: &str) {
-        self.text_f(title, ACCENT, Font::Bold);
+        let t = crate::style::title(&crate::i18n::tr(title));
+        self.text_f(&t, crate::style::accent(), Font::Bold);
         self.y += self.s(6.0);
     }
 
@@ -540,7 +541,7 @@ impl Ui {
         let (tw, th) = self.measure(label, Font::Bold);
         let (bw, bh) = (tw + self.s(24.0), th + self.s(8.0));
         let (x, y) = self.place(bw, bh);
-        self.fill(x, y, x + bw, y + bh, if primary { GREEN } else { btn() });
+        self.fill(x, y, x + bw, y + bh, if primary { crate::style::primary() } else { btn() });
         self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, label, Font::Bold, if primary { ON_ACC } else { FG });
         self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh })
     }
@@ -549,7 +550,7 @@ impl Ui {
     pub fn link(&mut self, label: &str) -> bool {
         let (tw, th) = self.measure(label, Font::Norm);
         let (x, y) = self.place(tw, th);
-        self.draw(x, y, label, Font::Norm, ACCENT);
+        self.draw(x, y, label, Font::Norm, crate::style::accent());
         self.clicked(RECT { left: x - 2, top: y, right: x + tw + 2, bottom: y + th })
     }
 
@@ -588,7 +589,7 @@ impl Ui {
         self.fill(x, y, x + self.width, y + h, card());
         let b = self.s(16.0);
         let (bx, by) = (x + self.s(10.0), y + (h - b) / 2);
-        self.fill(bx, by, bx + b, by + b, if *on { GREEN } else { btn() });
+        self.fill(bx, by, bx + b, by + b, if *on { crate::style::primary() } else { btn() });
         if *on {
             let (cw, chh) = self.measure("✓", Font::Bold);
             self.draw(bx + (b - cw) / 2, by + (b - chh) / 2, "✓", Font::Bold, ON_ACC);
