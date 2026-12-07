@@ -189,6 +189,7 @@ struct App {
     /// zapret: (ядро работает, Zapret Desk открыт), когда проверяли
     zapret: (bool, bool),
     zapret_t: Option<Instant>,
+    ext_ip_t: Option<Instant>,
     netinfo: stats::NetInfo,
     ov: overlay::Overlay,
     auto: autogame::Auto,
@@ -1704,6 +1705,7 @@ fn main() {
             ext_ip: Arc::new(Mutex::new(None)),
             zapret: (false, false),
             zapret_t: None,
+            ext_ip_t: None,
             netinfo: stats::NetInfo::default(),
             ov: overlay::Overlay::new(ov_on && ov_start),
             auto: autogame::Auto::default(),

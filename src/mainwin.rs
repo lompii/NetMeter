@@ -163,6 +163,7 @@ pub fn create(page: usize) {
         u.set_area(cx, ban + pad, fw - side - 2 * pad);
         match page {
             P_OVERVIEW => {
+                with_app(|a| a.refresh_net_info());
                 let Some(hit) = with_app(|a| u.canvas(|dc| a.overview_into(dc, cx, ban + pad))) else {
                     u.skip();
                     return true;

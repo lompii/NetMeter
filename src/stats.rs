@@ -369,21 +369,34 @@ impl App {
                 None
             };
             self.stats = Some(StatsWin { hwnd, fonts, hits: Vec::new(), w: cw, h: ch, banner });
-            if self.ext_ip.lock().unwrap().is_none() {
-                let ip = self.ext_ip.clone();
-                std::thread::spawn(move || {
-                    if let Some(b) = net::https_get("api.ipify.org", "/") {
-                        let s = String::from_utf8_lossy(&b).trim().to_string();
-                        if !s.is_empty() && s.len() < 64 {
-                            *ip.lock().unwrap() = Some(s);
-                        }
-                    }
-                });
-            }
+            self.fetch_ext_ip();
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetTimer(hwnd, 1, 1000, None);
         }
+    }
+
+    /// Внешний IP — один раз за запуск, в фоне (повтор, если не получилось).
+    fn fetch_ext_ip(&mut self) {
+        if self.ext_ip.lock().unwrap().is_some() || self.ext_ip_t.map_or(false, |t| t.elapsed().as_secs() < 30) {
+            return;
+        }
+        self.ext_ip_t = Some(Instant::now());
+        let ip = self.ext_ip.clone();
+        std::thread::spawn(move || {
+            if let Some(b) = net::https_get("api.ipify.org", "/") {
+                let s = String::from_utf8_lossy(&b).trim().to_string();
+                if !s.is_empty() && s.len() < 64 {
+                    *ip.lock().unwrap() = Some(s);
+                }
+            }
+        });
+    }
+
+    /// Для главного окна новых интерфейсов: внешний и локальный IP, адаптер.
+    pub fn refresh_net_info(&mut self) {
+        self.fetch_ext_ip();
+        self.net_info();
     }
 
     pub fn start_speedtest(&mut self) {
