@@ -1651,6 +1651,8 @@ fn main() {
             cfg.set("offsets_v2", json!(true));
         }
         let ov_on = cfg.b("overlay");
+        // оверлей при запуске скрыт — показывается по сочетанию клавиш (если не выбрано иначе)
+        let ov_start = cfg.b("ov_show_on_start");
         // тема: при первом запуске — по дате, дальше — выбранная
         if cfg.s("theme").is_empty() {
             cfg.set("theme", json!(theme::by_date(today())));
@@ -1703,7 +1705,7 @@ fn main() {
             zapret: (false, false),
             zapret_t: None,
             netinfo: stats::NetInfo::default(),
-            ov: overlay::Overlay::new(ov_on),
+            ov: overlay::Overlay::new(ov_on && ov_start),
             auto: autogame::Auto::default(),
             mirrors: Vec::new(),
             apps: apps::Apps::default(),

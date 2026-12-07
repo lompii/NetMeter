@@ -83,6 +83,8 @@ fn replace_whole(s: &str, from: &str, to: &str) -> String {
 
 const PAIRS: &[(&str, &str)] = &[
     // ---- главное окно (страницы) и zapret
+    ("Показывать сразу при запуске NetMeter (иначе — по сочетанию клавиш)", "Show right after NetMeter starts (otherwise — by hotkey)"),
+    ("Показать / скрыть оверлей:", "Show / hide overlay:"),
     ("Обход блокировок работает (winws запущен).", "Bypass is running (winws started)."),
     ("Обход блокировок выключен (winws не запущен).", "Bypass is off (winws not running)."),
     ("Zapret Desk не найден — укажите, где он лежит.", "Zapret Desk not found — choose where it is."),

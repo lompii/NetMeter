@@ -13,6 +13,7 @@ use crate::{game, overlay, with_app};
 pub(crate) struct Snap {
     widget_ping: bool,
     widget_zapret: bool,
+    ov_start: bool,
     zapret: (bool, bool),
     zapret_path: String,
     month: bool,
@@ -66,6 +67,7 @@ pub(crate) fn snap() -> Option<Snap> {
         Snap {
             widget_ping: a.cfg.b("widget_ping"),
             widget_zapret: a.cfg.b("widget_zapret"),
+            ov_start: a.cfg.b("ov_show_on_start"),
             zapret: a.zapret,
             zapret_path: a.cfg.s("zapret_desk").to_string(),
             month: a.cfg.s("sum_mode") == "month",
@@ -329,6 +331,11 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                         a.overlay_settings_changed(!v);
                     });
                 }
+                let mut v = s.ov_start;
+                if u.check("Показывать сразу при запуске NetMeter (иначе — по сочетанию клавиш)", &mut v) {
+                    set("ov_show_on_start", json!(v));
+                }
+                u.text(&format!("{} {}", crate::i18n::tr("Показать / скрыть оверлей:"), s.ov_keys), ui::DIM);
                 u.gap(6.0);
                 u.text("Что показывать:", ui::FG);
                 u.gap(4.0);

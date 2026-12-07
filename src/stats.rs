@@ -344,12 +344,11 @@ impl App {
             let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
             AdjustWindowRectEx(&mut rc, style, 0, 0);
             let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
-            // над виджетом, правым краем к нему
+            // по центру экрана (рабочей области)
             let mut wa: RECT = std::mem::zeroed();
             SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
-            let right = self.pos.0 + self.w;
-            let x = (right - ww).max(wa.left).min(wa.right - ww).max(wa.left);
-            let y = (self.pos.1 - wh - self.s(40.0)).max(wa.top).min(wa.bottom - wh).max(wa.top);
+            let x = (wa.left + (wa.right - wa.left - ww) / 2).max(wa.left);
+            let y = (wa.top + (wa.bottom - wa.top - wh) / 2).max(wa.top);
 
             let hwnd = CreateWindowExW(0, class.as_ptr(), w(&crate::i18n::tr("NetMeter — статистика")).as_ptr(), style,
                                        x, y, ww, wh, std::ptr::null_mut(), std::ptr::null_mut(), inst,

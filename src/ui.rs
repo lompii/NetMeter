@@ -157,8 +157,12 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
         AdjustWindowRectEx(&mut rc, style, 0, ex);
         let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        SetWindowPos(hwnd, std::ptr::null_mut(), (sw - ww) / 2, ((sh - wh) / 3).max(0), ww, wh, SWP_NOZORDER);
+        // по центру рабочей области (без панели задач)
+        let mut wa: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+        let x = (wa.left + (wa.right - wa.left - ww) / 2).max(wa.left);
+        let y = (wa.top + (wa.bottom - wa.top - wh) / 2).max(wa.top);
+        SetWindowPos(hwnd, std::ptr::null_mut(), x, y, ww, wh, SWP_NOZORDER);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         if tick_ms > 0 {
