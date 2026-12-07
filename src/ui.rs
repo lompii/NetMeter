@@ -113,6 +113,11 @@ fn mkfont(pt: f64, bold: bool) -> HFONT {
 
 /// Открыть окно. `width` — ширина содержимого в «логических» пикселях, `tick_ms` — как часто перерисовывать.
 pub fn open(title: &str, width: f64, tick_ms: u32, ui: UiFn) -> HWND {
+    open_ex(title, width, tick_ms, true, ui)
+}
+
+/// То же, `topmost` — окно поверх всех (диалоги) или обычное (главное окно).
+pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -> HWND {
     unsafe {
         let inst = GetModuleHandleW(std::ptr::null());
         let class = w("NetMeterForm");
@@ -132,7 +137,9 @@ pub fn open(title: &str, width: f64, tick_ms: u32, ui: UiFn) -> HWND {
         let sc = scale();
         let cw = (width * sc) as i32;
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-        let hwnd = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), w(&crate::i18n::tr(title)).as_ptr(), style,
+        let ex = if topmost { WS_EX_TOPMOST } else { 0 };
+        let style = if topmost { style } else { style | WS_MINIMIZEBOX };
+        let hwnd = CreateWindowExW(ex, class.as_ptr(), w(&crate::i18n::tr(title)).as_ptr(), style,
                                    0, 0, cw, 100, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         if hwnd.is_null() {
             return hwnd;
@@ -148,7 +155,7 @@ pub fn open(title: &str, width: f64, tick_ms: u32, ui: UiFn) -> HWND {
         run(hwnd, None, None);
         let (cw, ch) = FORMS.with(|m| m.borrow().get(&(hwnd as isize)).map(|f| (f.width, f.height))).unwrap_or((cw, 100));
         let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        AdjustWindowRectEx(&mut rc, style, 0, WS_EX_TOPMOST);
+        AdjustWindowRectEx(&mut rc, style, 0, ex);
         let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
         let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         SetWindowPos(hwnd, std::ptr::null_mut(), (sw - ww) / 2, ((sh - wh) / 3).max(0), ww, wh, SWP_NOZORDER);
@@ -530,6 +537,47 @@ impl Ui {
         self.fill(x0, y + h, x0 + self.width, y + h + 1, card());
         self.y += h + self.s(14.0);
         hit
+    }
+
+    /// Своя отрисовка в прямоугольнике (координаты окна). `draw` рисует в DC и отдаёт кликабельные зоны;
+    /// возвращает зону, по которой кликнули в этом кадре.
+    pub fn canvas<T: Clone>(&mut self, draw: impl FnOnce(HDC) -> Vec<(RECT, T)>) -> Option<T> {
+        let zones = draw(self.dc);
+        let mut hit = None;
+        for (r, t) in zones {
+            if self.clicked(r) {
+                hit = Some(t);
+            }
+        }
+        hit
+    }
+
+    pub fn pad(&self) -> i32 {
+        self.pad
+    }
+
+    /// Ширина окна целиком.
+    pub fn form_w(&self) -> i32 {
+        self.width + 2 * self.pad
+    }
+
+    pub fn pos(&self) -> (i32, i32) {
+        (self.x, self.y)
+    }
+
+    /// Сдвинуть «курсор» раскладки: дальше элементы идут с (x, y) шириной w.
+    pub fn set_area(&mut self, x: i32, y: i32, w: i32) {
+        self.x = x;
+        self.y = y;
+        self.width = w;
+    }
+
+    pub fn set_min_h(&mut self, h: i32) {
+        self.min_y = self.min_y.max(h);
+    }
+
+    pub fn add_y(&mut self, h: i32) {
+        self.y += h;
     }
 
     /// Вкладки столбиком слева (новые интерфейсы). Содержимое дальше идёт справа от них.

@@ -19,6 +19,8 @@ mod apps;
 mod update;
 mod transfer;
 mod style;
+mod mainwin;
+mod zapret;
 mod hw;
 mod lan;
 mod settings;
@@ -184,6 +186,9 @@ struct App {
     spd_hist: VecDeque<(f64, f64)>,
     speed: net::SpeedShared,
     ext_ip: Arc<Mutex<Option<String>>>,
+    /// zapret: (ядро работает, Zapret Desk открыт), когда проверяли
+    zapret: (bool, bool),
+    zapret_t: Option<Instant>,
     netinfo: stats::NetInfo,
     ov: overlay::Overlay,
     auto: autogame::Auto,
@@ -503,6 +508,14 @@ impl App {
         }
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
+        if self.cfg.b("widget_zapret") {
+            // запрет: Z зелёный — обход работает, красный — выключен. Места на 4 показателя — убираем Σ
+            if v.len() >= 8 {
+                v.truncate(v.len() - 2);
+            }
+            v.push(("Z".into(), if self.zapret.0 { C_GOOD } else { C_BAD }, true));
+            v.push((if self.zapret.0 { "вкл".into() } else { "выкл".into() }, pal.fg, true));
+        }
         // свой цвет цифр
         if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
             let c = Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
@@ -672,6 +685,8 @@ impl App {
             self.usage.save();
         }
         self.auto_tick();
+        mainwin::set_host(self.hwnd);
+        self.zapret_tick();
         self.apps_tick();
         self.update_tick();
         self.lan_tick();
@@ -759,6 +774,8 @@ impl App {
         let wt = self.wt();
         theme::set_light(theme::is_light(wt.bg));
         ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
+        // главное окно новых интерфейсов — заново: другая шапка и цвета
+        mainwin::restart(mainwin::P_SETTINGS + 3);
         self.make_fonts();
         self.place();
         self.update_shortcut(false);
@@ -771,6 +788,10 @@ impl App {
 
     /// Цвета окон и меню: от выбранного интерфейса, у старого — от темы.
     fn wt(&self) -> &'static theme::Theme {
+        // «Светлая» и «Своя» темы задают цвета окон и в новых интерфейсах
+        if matches!(self.theme.key, "light" | "custom") {
+            return self.theme;
+        }
         style::get().theme.as_ref().unwrap_or(self.theme)
     }
 
@@ -938,6 +959,16 @@ impl App {
     }
 
     /// Окна открываем уже после того, как закончилась обработка меню.
+    /// Раз в 3 секунды смотрим, работает ли zapret (процесс winws).
+    fn zapret_tick(&mut self) {
+        if self.zapret_t.map_or(false, |t| t.elapsed().as_secs() < 3) {
+            return;
+        }
+        self.zapret_t = Some(Instant::now());
+        let procs = util::processes();
+        self.zapret = (zapret::running(&procs), zapret::desk_running(&procs));
+    }
+
     fn post_form(&self, kind: usize) {
         unsafe { PostMessageW(self.hwnd, WM_APP_FORM, kind, 0) };
     }
@@ -1431,6 +1462,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_CALIBRATE => game::open_calibrate(),
                 ID_LIMIT_CUSTOM => game::open_custom_limit(),
                 ID_OV_KEYS => { with_app(|a| a.record_hotkey()); }
+                // новые интерфейсы: всё — страницы одного главного окна
+                _ if !style::is_old() && matches!(wp, ID_STATS | ID_SETTINGS | ID_SETTINGS_OV | ID_SETTINGS_LOOK | ID_SETTINGS_PING) => {
+                    let page = match wp {
+                        ID_STATS => mainwin::P_OVERVIEW,
+                        ID_SETTINGS_OV => mainwin::P_SETTINGS + 2,
+                        ID_SETTINGS_LOOK => mainwin::P_SETTINGS + 3,
+                        ID_SETTINGS_PING => mainwin::P_SETTINGS + 1,
+                        _ => mainwin::P_SETTINGS,
+                    };
+                    mainwin::create(page);
+                }
+                _ if (mainwin::MSG_BASE..mainwin::MSG_BASE + mainwin::PAGES.len()).contains(&wp) => {
+                    mainwin::create(wp - mainwin::MSG_BASE);
+                }
                 ID_STATS => { with_app(|a| a.open_stats()); }
                 ID_SETTINGS => settings::open(0),
                 ID_SETTINGS_OV => settings::open(2),
@@ -1612,7 +1657,7 @@ fn main() {
         theme::set_custom(cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32), cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
         style::set(&cfg.s("ui_style"));
         let theme_now = theme::get(&cfg.s("theme"));
-        let wt = style::get().theme.as_ref().unwrap_or(theme_now);
+        let wt = if matches!(theme_now.key, "light" | "custom") { theme_now } else { style::get().theme.as_ref().unwrap_or(theme_now) };
         theme::set_light(theme::is_light(wt.bg));
         ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
         let target = { let t = cfg.s("target"); if t.is_empty() { "sto".to_string() } else { t } };
@@ -1653,6 +1698,8 @@ fn main() {
             spd_hist: VecDeque::new(),
             speed: Arc::new(Mutex::new(net::SpeedTest::default())),
             ext_ip: Arc::new(Mutex::new(None)),
+            zapret: (false, false),
+            zapret_t: None,
             netinfo: stats::NetInfo::default(),
             ov: overlay::Overlay::new(ov_on),
             auto: autogame::Auto::default(),

@@ -234,22 +234,44 @@ impl App {
 
 /// Окно «Трафик по программам».
 pub fn open_window() {
+    if !crate::style::is_old() {
+        crate::mainwin::open(crate::mainwin::P_APPS);
+        return;
+    }
     let mut period = 0usize;
     ui::open("Трафик по программам", 520.0, 1000, Box::new(move |u| {
+        if !page(u, &mut period) {
+            return true;
+        }
+        u.gap(14.0);
+        let mut keep = true;
+        u.row(|u| {
+            if u.button("Закрыть", true) {
+                keep = false;
+            }
+        });
+        keep
+    }));
+}
+
+/// Содержимое «Трафик по программам». false — данных сейчас нет (кадр пропущен).
+pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
+    let period_v = *period;
+    {
         let Some((rows, status, total)) = with_app(|a| {
             let d = today();
             let (day, yest, ym) = (d.iso(), crate::stats::add_days_pub(d, -1).iso(), d.ym());
-            let pred = |k: &str| match period { 0 => k == day, 1 => k == yest, _ => k.starts_with(&ym) };
+            let pred = |k: &str| match period_v { 0 => k == day, 1 => k == yest, _ => k.starts_with(&ym) };
             let rows = a.apps_sum(&pred);
-            let total = match period {
+            let total = match period_v {
                 0 => a.usage.day_total(&day),
                 1 => a.usage.day_total(&yest),
                 _ => a.usage.month_total(&ym),
             };
             (rows, a.apps.status.clone(), total)
-        }) else { u.skip(); return true };
-        if let Some(i) = u.choice(&["Сегодня", "Вчера", "Этот месяц"], Some(period)) {
-            period = i;
+        }) else { u.skip(); return false };
+        if let Some(i) = u.choice(&["Сегодня", "Вчера", "Этот месяц"], Some(period_v)) {
+            *period = i;
         }
         u.gap(8.0);
         if !status.is_empty() {
@@ -268,13 +290,6 @@ pub fn open_window() {
         if !rows.is_empty() && rest > 1024.0 * 1024.0 {
             u.list_row("остальное", &fmt_size(rest), ui::DIM, false);
         }
-        u.gap(14.0);
-        let mut keep = true;
-        u.row(|u| {
-            if u.button("Закрыть", true) {
-                keep = false;
-            }
-        });
-        keep
-    }));
+    }
+    true
 }

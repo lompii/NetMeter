@@ -917,7 +917,7 @@ fn limit_menu(hwnd: HWND, cur: f64) -> Option<f64> {
     }
 }
 
-fn on_click(hwnd: HWND, hit: Hit) {
+pub(crate) fn on_click(hwnd: HWND, hit: Hit) {
     match hit {
         Hit::Region(code) => {
             with_app(|a| a.set_target(&code));
@@ -1200,10 +1200,6 @@ impl App {
         let m = self.dash_metrics();
         let st = crate::style::get();
         let th = self.wt();
-        let (c_down, c_up, c_ping, c_traf) = dash_cols(st.key);
-        let bits = self.cfg.b("bits");
-        let d = today();
-        let g = Gfx::new(p.dc);
         let mut hits: Vec<(RECT, Hit)> = Vec::new();
         let (cw, ch) = self.dash_size();
         let oy = m.ban;
@@ -1287,10 +1283,24 @@ impl App {
             }
         }
 
-        let x0 = m.side + m.pad;
+        hits.extend(self.draw_overview(p, m.side + m.pad, oy + m.top + m.pad));
+        hits
+    }
+
+    /// Сводка (как на макетах): карточки, графики, трафик, программы, тест скорости. (x0, y0) — левый верх.
+    fn draw_overview(&self, p: &Pen, x0: i32, y0: i32) -> Vec<(RECT, Hit)> {
+        let s = |v: f64| self.s(v);
+        let m = self.dash_metrics();
+        let st = crate::style::get();
+        let th = self.wt();
+        let (c_down, c_up, c_ping, c_traf) = dash_cols(st.key);
+        let bits = self.cfg.b("bits");
+        let d = today();
+        let g = Gfx::new(p.dc);
+        let mut hits: Vec<(RECT, Hit)> = Vec::new();
         let colx = |c: i32| x0 + c * (m.colw + m.gap);
         let span = |n: i32| n * m.colw + (n - 1) * m.gap;
-        let mut y = oy + m.top + m.pad;
+        let mut y = y0;
 
         // ---------------- ряд 1: загрузка, отдача, пинг ----------------
         let ps = self.ping.lock().unwrap();
@@ -1511,6 +1521,115 @@ impl App {
         }
         hits
     }
+
+    /// Размер сводки (без навигации и шапки).
+    pub fn overview_size(&self) -> (i32, i32) {
+        let m = self.dash_metrics();
+        (3 * m.colw + 2 * m.gap, m.r1 + m.r2 + m.r3 + m.r4 + m.r5 + 4 * m.gap)
+    }
+
+    /// Нарисовать сводку в чужой DC (главное окно новых интерфейсов).
+    pub fn overview_into(&self, dc: HDC, x: i32, y: i32) -> Vec<(RECT, Hit)> {
+        DASH_FONTS.with(|f| {
+            let mut f = f.borrow_mut();
+            let key = (crate::style::get().key, (self.scale * 100.0) as i32);
+            if f.as_ref().map_or(true, |(k, _)| *k != key) {
+                *f = Some((key, make_fonts(self.scale)));
+            }
+            let p = Pen { dc, fonts: &f.as_ref().unwrap().1 };
+            unsafe { SetBkMode(dc, TRANSPARENT as i32) };
+            self.draw_overview(&p, x, y)
+        })
+    }
+
+    /// Боковое меню главного окна: логотип, страницы, версия, выход.
+    pub fn side_nav_into(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str]) -> Vec<(RECT, Hit)> {
+        DASH_FONTS.with(|f| {
+            let mut f = f.borrow_mut();
+            let key = (crate::style::get().key, (self.scale * 100.0) as i32);
+            if f.as_ref().map_or(true, |(k, _)| *k != key) {
+                *f = Some((key, make_fonts(self.scale)));
+            }
+            let p = Pen { dc, fonts: &f.as_ref().unwrap().1 };
+            unsafe { SetBkMode(dc, TRANSPARENT as i32) };
+            self.draw_side_nav(&p, x, y, w, h, sel, pages)
+        })
+    }
+
+    fn draw_side_nav(&self, p: &Pen, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str]) -> Vec<(RECT, Hit)> {
+        let s = |v: f64| self.s(v);
+        let st = crate::style::get();
+        let th = self.wt();
+        let light = crate::theme::light();
+        let mut hits = Vec::new();
+        let nav_bg = if light { mix(th.bg, 0x000000, 0.04) } else { mix(th.bg, 0x000000, 0.3) };
+        p.fill(x, y, x + w, y + h, nav_bg);
+        let edge = if st.key == "hud" { st.accent } else { th.line };
+        p.fill(x + w - if st.key == "hud" { s(2.0) } else { 1 }, y, x + w, y + h, edge);
+        let mut yy = y + s(18.0);
+        let bx = x + s(16.0);
+        let (brand, bcol) = match st.key {
+            "neon" => ("NET//METER", 0xff2bd6),
+            "hud" => ("NETMETER", FG),
+            "terminal" => ("netmeter", st.accent),
+            _ => ("NetMeter", FG),
+        };
+        if !matches!(st.key, "neon" | "terminal" | "hud") {
+            rrect(p.dc, bx, yy, bx + s(24.0), yy + s(24.0), s(6.0), Some(st.accent), None);
+            p.text(bx + s(34.0), yy + (s(24.0) - p.line_h(F::Mid)) / 2, brand, F::Mid, bcol, 0);
+        } else {
+            p.text(bx, yy + (s(24.0) - p.line_h(F::Mid)) / 2, brand, F::Mid, bcol, 0);
+        }
+        yy += s(44.0);
+        let ih = s(34.0);
+        for (i, t) in pages.iter().enumerate() {
+            let rc = RECT { left: x + s(10.0), top: yy, right: x + w - s(10.0), bottom: yy + ih };
+            let on = i == sel;
+            let label = match st.key {
+                "terminal" => format!("{} {}", i + 1, crate::i18n::tr(t).to_lowercase()),
+                "hud" => crate::i18n::tr(t).to_uppercase(),
+                _ => crate::i18n::tr(t).into_owned(),
+            };
+            if on {
+                match st.key {
+                    "hud" => p.fill(rc.left, rc.top, rc.right, rc.bottom, st.accent),
+                    "neon" => rrect(p.dc, rc.left, rc.top, rc.right, rc.bottom, s(3.0), Some(mix(0xff2bd6, th.bg, 0.85)), Some(0xff2bd6)),
+                    _ => {
+                        rrect(p.dc, rc.left, rc.top, rc.right, rc.bottom, s(7.0), Some(if light { mix(th.bg, 0x000000, 0.1) } else { mix(th.card, 0xffffff, 0.05) }), None);
+                        p.fill(rc.left + s(4.0), rc.top + s(9.0), rc.left + s(7.0), rc.bottom - s(9.0), st.accent);
+                    }
+                }
+            }
+            let col = if on { if st.key == "hud" { 0x111316 } else if st.key == "neon" { 0xffe0f6 } else { FG } } else { DIM };
+            p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &label, if on { F::Bold } else { F::Norm }, col, 0);
+            hits.push((rc, Hit::Nav(i as u8)));
+            yy += ih + s(4.0);
+        }
+        let ey = y + h - s(48.0);
+        let rc = RECT { left: x + s(10.0), top: ey, right: x + w - s(10.0), bottom: ey + ih };
+        let ex = match st.key { "hud" => "ВЫХОД".to_string(), "terminal" => "q выход".to_string(), _ => crate::i18n::tr("Выход").into_owned() };
+        p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &ex, F::Norm, DIM, 0);
+        hits.push((rc, Hit::CloseApp));
+        p.text(rc.left + s(16.0), ey - s(20.0), &format!("{} {}", crate::i18n::tr("версия"), crate::update::short(crate::update::CURRENT)), F::Small, DIM, 0);
+        hits
+    }
+}
+
+thread_local! {
+    static DASH_FONTS: std::cell::RefCell<Option<((&'static str, i32), Fonts)>> = std::cell::RefCell::new(None);
+}
+
+fn make_fonts(sc: f64) -> Fonts {
+    Fonts {
+        norm: font(9.0, sc, false),
+        bold: font(9.0, sc, true),
+        big: font(22.0, sc, true),
+        mid: font(11.0, sc, true),
+        small: font(8.0, sc, false),
+    }
+}
+
+impl App {
 }
 
 fn mix(a: u32, b: u32, t: f64) -> u32 {

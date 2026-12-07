@@ -10,8 +10,11 @@ use crate::util::*;
 use crate::{game, overlay, with_app};
 
 /// Снимок настроек на один кадр окна.
-struct Snap {
+pub(crate) struct Snap {
     widget_ping: bool,
+    widget_zapret: bool,
+    zapret: (bool, bool),
+    zapret_path: String,
     month: bool,
     bits: bool,
     hide_fs: bool,
@@ -48,7 +51,7 @@ struct Snap {
     ui_style: String,
 }
 
-fn snap() -> Option<Snap> {
+pub(crate) fn snap() -> Option<Snap> {
     with_app(|a| {
         let p = a.ping.lock().unwrap();
         let target = p.target.clone();
@@ -62,6 +65,9 @@ fn snap() -> Option<Snap> {
             .unwrap_or_else(|| target.clone());
         Snap {
             widget_ping: a.cfg.b("widget_ping"),
+            widget_zapret: a.cfg.b("widget_zapret"),
+            zapret: a.zapret,
+            zapret_path: a.cfg.s("zapret_desk").to_string(),
             month: a.cfg.s("sum_mode") == "month",
             bits: a.cfg.b("bits"),
             hide_fs: a.cfg.b("hide_fullscreen"),
@@ -123,7 +129,7 @@ fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
     }
 }
 
-const TABS: [&str; 6] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система"];
+pub(crate) const TABS: [&str; 6] = ["Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система"];
 const POS: [(&str, &str); 5] = [("tl", "↖ Слева сверху"), ("tc", "↑ Сверху"), ("tr", "↗ Справа сверху"),
                                 ("bl", "↙ Слева снизу"), ("br", "↘ Справа снизу")];
 const SKINS: [(&str, &str); 5] = [("", "Обычный"), ("neon", "Неон"), ("minimal", "Минимализм"), ("rgb", "RGB"), ("big", "Крупный")];
@@ -144,14 +150,30 @@ const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 pub fn open(tab: usize) {
     let mut tab = tab.min(TABS.len() - 1);
     let mut reopen = false;
-    let new_ui = !crate::style::is_old();
-    ui::open("NetMeter — настройки", if new_ui { 760.0 } else { 580.0 }, 1000, Box::new(move |u| {
+    ui::open("NetMeter — настройки", 580.0, 1000, Box::new(move |u| {
         let Some(s) = snap() else { u.skip(); return true };
-        let picked = if new_ui { u.side_tabs(&TABS, tab) } else { u.tabs(&TABS, tab) };
-        if let Some(t) = picked {
+        if let Some(t) = u.tabs(&TABS, tab) {
             tab = t;
         }
         let mut keep = true;
+        tab_body(u, tab, &s, &mut reopen);
+        u.gap(18.0);
+        u.row(|u| {
+            if u.button("Готово", true) {
+                keep = false;
+            }
+        });
+        if reopen {
+            // шрифты окна — от интерфейса: открываем настройки заново уже в новом виде
+            with_app(|a| a.post_form(crate::ID_SETTINGS_LOOK));
+            return false;
+        }
+        keep
+    }));
+}
+
+/// Одна вкладка настроек (и страница главного окна в новых интерфейсах).
+pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) {
         match tab {
             // ---------------- Виджет ----------------
             0 => {
@@ -161,6 +183,10 @@ pub fn open(tab: usize) {
                 let mut v = s.widget_ping;
                 if u.check("Пинг (●) — до сервера, выбранного во вкладке «Пинг»", &mut v) {
                     set("widget_ping", json!(v));
+                }
+                let mut v = s.widget_zapret;
+                if u.check("Запрет (Z) — работает ли обход блокировок zapret", &mut v) {
+                    set("widget_zapret", json!(v));
                 }
                 u.gap(8.0);
                 u.text("Трафик Σ:", ui::FG);
@@ -392,19 +418,19 @@ pub fn open(tab: usize) {
                 let sl: Vec<&str> = crate::style::STYLES.iter().map(|x| x.label).collect();
                 if let Some(i) = u.choice(&sl, crate::style::STYLES.iter().position(|x| x.key == s.ui_style)) {
                     with_app(|a| a.set_style(crate::style::STYLES[i].key));
-                    reopen = true;
+                    *reopen = true;
                 }
                 if !s.ui_style.is_empty() {
                     u.gap(4.0);
                     if u.button("Вернуть старый интерфейс", false) {
                         with_app(|a| a.set_style(""));
-                        reopen = true;
+                        *reopen = true;
                     }
                 }
                 u.gap(12.0);
                 u.section("Тема");
                 if !s.ui_style.is_empty() {
-                    u.text("Тема меняет значок на виджете и иконку. Цвета окон задаёт интерфейс выше.", ui::DIM);
+                    u.text("Сезонные темы добавляют праздничную шапку, «Светлая» и «Своя» меняют цвета окон.", ui::DIM);
                     u.gap(4.0);
                 }
                 let mut labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
@@ -477,6 +503,35 @@ pub fn open(tab: usize) {
                         with_app(|a| a.command(id, &[]));
                     }
                 }
+                u.gap(12.0);
+                u.section("Zapret");
+                let (on, desk) = s.zapret;
+                u.text(if on { "Обход блокировок работает (winws запущен)." } else { "Обход блокировок выключен (winws не запущен)." },
+                       if on { ui::GOOD } else { ui::BAD });
+                u.gap(4.0);
+                let found = crate::zapret::find_desk(&s.zapret_path);
+                u.text(&match &found {
+                    Some(p) => format!("{} {}", crate::i18n::tr("Zapret Desk:"), p.display()),
+                    None => crate::i18n::tr("Zapret Desk не найден — укажите, где он лежит.").into_owned(),
+                }, ui::DIM);
+                u.gap(6.0);
+                let mut v = s.widget_zapret;
+                if u.check("Показывать на виджете (Z)", &mut v) {
+                    set("widget_zapret", json!(v));
+                }
+                u.gap(6.0);
+                u.row(|u| {
+                    if let Some(p) = &found {
+                        if u.button(if desk { "Zapret Desk уже открыт — показать" } else { "Открыть Zapret Desk" }, true) {
+                            shell_open(&p.display().to_string());
+                        }
+                    }
+                    if u.button("Указать Zapret Desk…", false) {
+                        if let Some(p) = crate::zapret::pick(u.hwnd) {
+                            set("zapret_desk", json!(p.display().to_string()));
+                        }
+                    }
+                });
             }
             // ---------------- Система ----------------
             _ => {
@@ -567,17 +622,4 @@ pub fn open(tab: usize) {
                 });
             }
         }
-        u.gap(18.0);
-        u.row(|u| {
-            if u.button("Готово", true) {
-                keep = false;
-            }
-        });
-        if reopen {
-            // шрифты окна — от интерфейса: открываем настройки заново уже в новом виде
-            with_app(|a| a.post_form(crate::ID_SETTINGS_LOOK));
-            return false;
-        }
-        keep
-    }));
 }

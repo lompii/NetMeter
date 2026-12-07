@@ -324,109 +324,127 @@ fn alert_new(f: Found) {
     }));
 }
 
+/// Состояние страницы «Кто в моей сети».
+pub struct LanPage {
+    edit: Option<String>,
+    first: bool,
+    fresh_edit: bool,
+}
+
+impl Default for LanPage {
+    fn default() -> Self {
+        LanPage { edit: None, first: true, fresh_edit: false }
+    }
+}
+
 /// Окно «Кто в моей сети».
 pub fn open_window() {
-    let mut edit: Option<String> = None; // MAC, который переименовываем
-    let mut first = true;
-    let mut fresh_edit = false;
-    ui::open("Кто в моей сети", 560.0, 500, Box::new(move |u| {
-        let Some((busy, prog, when, err, own, gw, known, watch)) = with_app(|a| {
-            if first {
-                first = false;
-                scan(a.lan.scan.clone());
-            }
-            let _ = a.lan.absorb();
-            let g = a.lan.scan.lock().unwrap();
-            (g.busy, g.progress, g.when, g.error.clone(), g.own_ip, g.gateway, a.lan.known.clone(), a.lan_watch())
-        }) else { u.skip(); return true };
-        let mut keep = true;
+    if !crate::style::is_old() {
+        crate::mainwin::open(crate::mainwin::P_LAN);
+        return;
+    }
+    let mut st = LanPage::default();
+    ui::open("Кто в моей сети", 560.0, 500, Box::new(move |u| page(u, &mut st, true)));
+}
 
-        if let Some(mac) = edit.clone() {
-            // ---- переименование устройства
-            let v = known.get(&mac).cloned().unwrap_or(Value::Null);
-            u.text_f("Имя устройства", ui::FG, Font::Bold);
-            u.text(&mac, ui::DIM);
-            u.gap(6.0);
-            let cur = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let mut name = u.edit(1, &cur, 360.0);
-            if fresh_edit {
-                fresh_edit = false;
-                u.set_edit(1, &cur);
-                name = cur.clone();
-            }
-            u.gap(8.0);
-            let mut trusted = v.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false);
-            if u.check("Это моё устройство (не оповещать)", &mut trusted) {
-                with_app(|a| a.lan.set(&mac, None, Some(trusted)));
-            }
-            u.gap(12.0);
-            u.row(|u| {
-                if u.button("Сохранить", true) {
-                    with_app(|a| a.lan.set(&mac, Some(name.trim()), None));
-                    edit = None;
-                }
-                if u.button("Забыть устройство", false) {
-                    with_app(|a| a.lan.forget(&mac));
-                    edit = None;
-                }
-                if u.button("Отмена", false) {
-                    edit = None;
-                }
-            });
-            return true;
+/// Содержимое «Кто в моей сети». Возвращает false, если нажали «Закрыть».
+pub fn page(u: &mut ui::Ui, st: &mut LanPage, closable: bool) -> bool {
+    let Some((busy, prog, when, err, own, gw, known, watch)) = with_app(|a| {
+        if st.first {
+            st.first = false;
+            scan(a.lan.scan.clone());
         }
+        let _ = a.lan.absorb();
+        let g = a.lan.scan.lock().unwrap();
+        (g.busy, g.progress, g.when, g.error.clone(), g.own_ip, g.gateway, a.lan.known.clone(), a.lan_watch())
+    }) else { u.skip(); return true };
+    let mut keep = true;
 
-        // ---- список
-        let mut w = watch;
-        if u.check("Следить за сетью и сообщать о новых устройствах", &mut w) {
-            with_app(|a| a.cfg.set("lan_watch", json!(w)));
-        }
+    if let Some(mac) = st.edit.clone() {
+        // ---- переименование устройства
+        let v = known.get(&mac).cloned().unwrap_or(Value::Null);
+        u.text_f("Имя устройства", ui::FG, Font::Bold);
+        u.text(&mac, ui::DIM);
         u.gap(6.0);
-        if busy {
-            u.text(&format!("{} {}/{}", crate::i18n::tr("Ищу устройства…"), prog.0, prog.1), ui::DIM);
-            u.progress(if prog.1 > 0 { prog.0 as f64 / prog.1 as f64 } else { 0.0 });
-        } else if !err.is_empty() {
-            u.text(&err, ui::BAD);
-        } else if let Some(t) = when {
-            u.text(&format!("{} {} {}", crate::i18n::tr("Проверено"), t.elapsed().as_secs() / 60,
-                            crate::i18n::tr("мин назад · нажми на устройство, чтобы дать имя")), ui::DIM);
+        let cur = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mut name = u.edit(1, &cur, 360.0);
+        if st.fresh_edit {
+            st.fresh_edit = false;
+            u.set_edit(1, &cur);
+            name = cur.clone();
         }
-        u.gap(6.0);
-        // сначала те, кто в сети сейчас, потом остальные
-        let mut rows: Vec<(String, Value)> = known.into_iter().collect();
-        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.get("last").and_then(|x| x.as_u64()).unwrap_or(0)));
-        let mut online = 0;
-        for (mac, v) in rows.iter().take(40) {
-            let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("");
-            let ipa = ip.parse::<Ipv4Addr>().ok();
-            let is_gw = ipa.is_some() && ipa == gw;
-            let is_own = ipa.is_some() && ipa == own;
-            let last = v.get("last").and_then(|x| x.as_u64()).unwrap_or(0);
-            let on = now_s().saturating_sub(last) <= 600;
-            online += on as usize;
-            let trusted = v.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false) || is_gw || is_own;
-            let left = format!("{}{}", if trusted { "✓ " } else { "• " }, label(mac, v, is_own, is_gw));
-            let right = format!("{ip}   {}", ago(last));
-            let col = if !on { ui::DIM } else if trusted { ui::GOOD } else { ui::FG };
-            if u.list_row(&left, &right, col, false) {
-                edit = Some(mac.clone());
-                fresh_edit = true;
-            }
+        u.gap(8.0);
+        let mut trusted = v.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false);
+        if u.check("Это моё устройство (не оповещать)", &mut trusted) {
+            with_app(|a| a.lan.set(&mac, None, Some(trusted)));
         }
-        if rows.is_empty() && !busy {
-            u.text("Устройства не найдены.", ui::DIM);
-        }
-        u.gap(4.0);
-        u.text(&format!("{} {online}   ·   ✓ — {}", crate::i18n::tr("Сейчас в сети:"), crate::i18n::tr("моё")), ui::DIM);
         u.gap(12.0);
         u.row(|u| {
-            if u.button("Обновить", false) {
-                with_app(|a| scan(a.lan.scan.clone()));
+            if u.button("Сохранить", true) {
+                with_app(|a| a.lan.set(&mac, Some(name.trim()), None));
+                st.edit = None;
             }
-            if u.button("Закрыть", true) {
-                keep = false;
+            if u.button("Забыть устройство", false) {
+                with_app(|a| a.lan.forget(&mac));
+                st.edit = None;
+            }
+            if u.button("Отмена", false) {
+                st.edit = None;
             }
         });
-        keep
-    }));
+        return true;
+    }
+
+    // ---- список
+    let mut w = watch;
+    if u.check("Следить за сетью и сообщать о новых устройствах", &mut w) {
+        with_app(|a| a.cfg.set("lan_watch", json!(w)));
+    }
+    u.gap(6.0);
+    if busy {
+        u.text(&format!("{} {}/{}", crate::i18n::tr("Ищу устройства…"), prog.0, prog.1), ui::DIM);
+        u.progress(if prog.1 > 0 { prog.0 as f64 / prog.1 as f64 } else { 0.0 });
+    } else if !err.is_empty() {
+        u.text(&err, ui::BAD);
+    } else if let Some(t) = when {
+        u.text(&format!("{} {} {}", crate::i18n::tr("Проверено"), t.elapsed().as_secs() / 60,
+                        crate::i18n::tr("мин назад · нажми на устройство, чтобы дать имя")), ui::DIM);
+    }
+    u.gap(6.0);
+    // сначала те, кто в сети сейчас, потом остальные
+    let mut rows: Vec<(String, Value)> = known.into_iter().collect();
+    rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.get("last").and_then(|x| x.as_u64()).unwrap_or(0)));
+    let mut online = 0;
+    for (mac, v) in rows.iter().take(40) {
+        let ip = v.get("ip").and_then(|x| x.as_str()).unwrap_or("");
+        let ipa = ip.parse::<Ipv4Addr>().ok();
+        let is_gw = ipa.is_some() && ipa == gw;
+        let is_own = ipa.is_some() && ipa == own;
+        let last = v.get("last").and_then(|x| x.as_u64()).unwrap_or(0);
+        let on = now_s().saturating_sub(last) <= 600;
+        online += on as usize;
+        let trusted = v.get("trusted").and_then(|x| x.as_bool()).unwrap_or(false) || is_gw || is_own;
+        let left = format!("{}{}", if trusted { "✓ " } else { "• " }, label(mac, v, is_own, is_gw));
+        let right = format!("{ip}   {}", ago(last));
+        let col = if !on { ui::DIM } else if trusted { ui::GOOD } else { ui::FG };
+        if u.list_row(&left, &right, col, false) {
+            st.edit = Some(mac.clone());
+            st.fresh_edit = true;
+        }
+    }
+    if rows.is_empty() && !busy {
+        u.text("Устройства не найдены.", ui::DIM);
+    }
+    u.gap(4.0);
+    u.text(&format!("{} {online}   ·   ✓ — {}", crate::i18n::tr("Сейчас в сети:"), crate::i18n::tr("моё")), ui::DIM);
+    u.gap(12.0);
+    u.row(|u| {
+        if u.button("Обновить", false) {
+            with_app(|a| scan(a.lan.scan.clone()));
+        }
+        if closable && u.button("Закрыть", true) {
+            keep = false;
+        }
+    });
+    keep
 }
