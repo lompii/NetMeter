@@ -191,8 +191,9 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                     set("widget_ping", json!(v));
                 }
                 let mut v = s.widget_zapret;
-                if u.check("Запрет (Z) — работает ли обход блокировок zapret", &mut v) {
+                if u.check("Zapret — работает ли обход блокировок (отдельно справа)", &mut v) {
                     set("widget_zapret", json!(v));
+                    widget_restyle();
                 }
                 u.gap(8.0);
                 u.text("Трафик Σ:", ui::FG);
@@ -692,22 +693,25 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
     u.gap(12.0);
     u.section("На виджете");
     let mut v = s.widget_zapret;
-    if u.check("Показывать значок Z на панели задач", &mut v) {
+    if u.check("Показывать zapret на панели задач (справа от трафика)", &mut v) {
         set("widget_zapret", json!(v));
+        widget_restyle();
     }
     if s.widget_zapret {
         u.gap(4.0);
-        u.text("Рядом со значком:", ui::FG);
+        u.text("Вид:", ui::FG);
         u.gap(4.0);
-        if let Some(i) = u.choice(&["вкл / выкл", "Discord и YouTube (DS ✓ YT ✓)"], Some(s.zapret_mode.min(1))) {
+        if let Some(i) = u.choice(&["Плашка zapret + Discord и YouTube", "Только плашка Z"], Some(s.zapret_mode.min(1))) {
             set("zapret_mode", json!(i));
+            widget_restyle();
         }
         u.gap(4.0);
         let mut h = s.zapret_hide;
         if u.check("Прятать, когда обход выключен", &mut h) {
             set("zapret_hide_off", json!(h));
+            widget_restyle();
         }
         u.gap(2.0);
-        u.text("Z зелёный — обход работает, жёлтый — работает, но Discord или YouTube не открывается, красный — выключен.", ui::DIM);
+        u.text("Плашка зелёная — обход работает, жёлтая — работает, но Discord или YouTube не открывается, красная — выключен. Точки: открывается ли Discord (DS) и YouTube (YT).", ui::DIM);
     }
 }

@@ -170,6 +170,8 @@ struct App {
     font_b: HFONT,
     font_sym: HFONT,
     sym_w: i32,
+    /// ширина колонки zapret справа (0 — не показываем)
+    zw: i32,
     theme: &'static theme::Theme,
     w: i32,
     h: i32,
@@ -251,9 +253,21 @@ impl App {
                 SelectObject(dc, self.font_sym);
                 self.sym_w = text_w(dc, self.theme.sym) + self.s(5.0);
             }
+            // колонка zapret: плашка «zapret» и точки Discord / YouTube (или одна плашка Z)
+            self.zw = 0;
+            if self.zapret_shown() {
+                SelectObject(dc, self.font_b);
+                let pill = |t: &str| text_w(dc, t) + self.s(12.0);
+                self.zw = if self.cfg.f("zapret_mode").unwrap_or(0.0) as usize == 1 {
+                    pill("Z") + self.s(4.0)
+                } else {
+                    let dots = self.s(7.0) * 2 + self.s(3.0) * 2 + text_w(dc, "DS") + text_w(dc, "YT") + self.s(8.0);
+                    pill("zapret").max(dots)
+                } + self.s(10.0); // отступ от трафика
+            }
             DeleteDC(dc);
             let pad = self.s(6.0);
-            self.w = pad * 2 + self.sym_w + (self.col_icon + self.s(3.0) + self.col_val) * 2 + self.s(6.0);
+            self.w = pad * 2 + self.sym_w + (self.col_icon + self.s(3.0) + self.col_val) * 2 + self.s(6.0) + self.zw;
             self.h = self.line_h * 2 + self.s(2.0);
         }
     }
@@ -510,25 +524,6 @@ impl App {
         }
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
-        if self.cfg.b("widget_zapret") && (self.zapret.0 || !self.cfg.b("zapret_hide_off")) {
-            // запрет: Z зелёный — обход работает, жёлтый — работает, но Discord/YouTube не открывается,
-            // красный — выключен. Места на 4 показателя — убираем Σ
-            if v.len() >= 8 {
-                v.truncate(v.len() - 2);
-            }
-            let sv = zapret::svc();
-            let broken = sv.discord == Some(false) || sv.youtube == Some(false);
-            let zc = if !self.zapret.0 { C_BAD } else if broken { C_WARN } else { C_GOOD };
-            v.push(("Z".into(), zc, true));
-            let en = i18n::english();
-            let txt = if self.cfg.f("zapret_mode").unwrap_or(0.0) as usize == 1 {
-                let m = |o: Option<bool>| match o { Some(true) => "✓", Some(false) => "✗", None => "·" };
-                format!("DS {} YT {}", m(sv.discord), m(sv.youtube))
-            } else {
-                match (self.zapret.0, en) { (true, false) => "вкл", (false, false) => "выкл", (true, true) => "on", _ => "off" }.into()
-            };
-            v.push((txt, pal.fg, true));
-        }
         // свой цвет цифр
         if let Some(c) = self.cfg.f("widget_color").map(|c| c as u32) {
             let c = Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8);
@@ -596,6 +591,9 @@ impl App {
                 TextOutW(dc, x, y, wt.as_ptr(), (wt.len() - 1) as i32);
                 runs.push((RECT { left: x - 1, top: y, right: x + tw + 2, bottom: y + self.line_h }, *col));
                 neon.push(neon_pair(&texts[i - i % 2].0, texts[i - i % 2].1, self.light));
+            }
+            if self.zw > 0 {
+                self.draw_zapret(dc, w_ - self.s(6.0) - self.zw + self.s(10.0), &mut runs, &mut neon);
             }
             if self.theme.festive() {
                 // символ темы слева: ❄ ✿ ☀ ☂
@@ -972,6 +970,92 @@ impl App {
     }
 
     /// Окна открываем уже после того, как закончилась обработка меню.
+    /// Показывать ли колонку zapret на виджете.
+    fn zapret_shown(&self) -> bool {
+        self.cfg.b("widget_zapret") && (self.zapret.0 || !self.cfg.b("zapret_hide_off"))
+    }
+
+    /// Колонка zapret справа на виджете. Плашка залита цветом состояния (зелёная — обход работает,
+    /// жёлтая — работает, но Discord/YouTube не открывается, красная — выключен), надпись на ней
+    /// «вырезана» — сквозь неё видна панель задач. Ниже — точки Discord и YouTube.
+    unsafe fn draw_zapret(&self, dc: HDC, x: i32, runs: &mut Vec<(RECT, Rgb)>, neon: &mut Vec<(Rgb, Rgb)>) {
+        use windows_sys::Win32::Graphics::GdiPlus as gp;
+        let sv = zapret::svc();
+        let on = self.zapret.0;
+        let broken = sv.discord == Some(false) || sv.youtube == Some(false);
+        let state = if !on { C_BAD } else if broken { C_WARN } else { C_GOOD };
+        let svc_col = |o: Option<bool>| match o { Some(true) => C_GOOD, Some(false) => C_BAD, None => Rgb(0x9e, 0x9e, 0x9e) };
+        let compact = self.cfg.f("zapret_mode").unwrap_or(0.0) as usize == 1;
+        let cw = self.zw - self.s(10.0);
+        let mut g = std::ptr::null_mut();
+        gp::GdipCreateFromHDC(dc, &mut g);
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+        let mut white = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(0xffff_ffff, &mut white);
+        let fill_pill = |l: i32, t: i32, r: i32, b: i32| {
+            let (l, t, r, b) = (l as f32, t as f32, r as f32, b as f32);
+            let d = b - t;
+            let br = white as *mut gp::GpBrush;
+            gp::GdipFillEllipse(g, br, l, t, d, d);
+            gp::GdipFillEllipse(g, br, r - d, t, d, d);
+            gp::GdipFillRectangle(g, br, l + d / 2.0, t, (r - l - d).max(0.0), d);
+        };
+        let neon_of = |c: Rgb| (mix_rgb(c, Rgb(255, 255, 255), 0.5), c);
+        // плашка
+        let (label, top, bot) = if compact {
+            let ph = self.line_h + self.s(4.0);
+            let t = (self.h - ph) / 2;
+            ("Z", t, t + ph)
+        } else {
+            ("zapret", self.s(2.0), self.line_h)
+        };
+        SelectObject(dc, self.font_b);
+        let lw = text_w(dc, label);
+        let pw = if compact { cw } else { lw + self.s(12.0) };
+        let pl = x + (cw - pw) / 2;
+        fill_pill(pl, top, pl + pw, bot);
+        let mut dots = Vec::new();
+        if !compact {
+            // точки Discord и YouTube
+            let d = self.s(7.0);
+            let y = self.line_h + (self.line_h - d) / 2 + self.s(1.0);
+            let mut xx = x + (cw - (d * 2 + self.s(3.0) * 2 + text_w(dc, "DS") + text_w(dc, "YT") + self.s(8.0))) / 2;
+            for (name, st) in [("DS", sv.discord), ("YT", sv.youtube)] {
+                gp::GdipFillEllipse(g, white as *mut gp::GpBrush, xx as f32, y as f32, d as f32, d as f32);
+                dots.push((RECT { left: xx - 1, top: y - 1, right: xx + d + 1, bottom: y + d + 1 }, svc_col(st)));
+                xx += d + self.s(3.0);
+                dots.push((RECT { left: xx, top: self.line_h, right: xx + text_w(dc, name) + 1, bottom: self.line_h * 2 + self.s(2.0) },
+                           if on { Rgb(0xe0, 0xe0, 0xe0) } else { Rgb(0x9e, 0x9e, 0x9e) }));
+                xx += text_w(dc, name) + self.s(8.0);
+            }
+        }
+        gp::GdipDeleteBrush(white as *mut gp::GpBrush);
+        gp::GdipDeleteGraphics(g);
+        GdiFlush();
+        // надпись на плашке — чёрным: там, где чёрное, виджет прозрачный
+        SetTextColor(dc, 0);
+        let ty = top + (bot - top - self.line_h) / 2;
+        let wl = w(label);
+        TextOutW(dc, pl + (pw - lw) / 2, ty, wl.as_ptr(), (wl.len() - 1) as i32);
+        SetTextColor(dc, 0x00FF_FFFF);
+        if !compact {
+            let d = self.s(7.0);
+            let mut xx = x + (cw - (d * 2 + self.s(3.0) * 2 + text_w(dc, "DS") + text_w(dc, "YT") + self.s(8.0))) / 2;
+            for name in ["DS", "YT"] {
+                xx += d + self.s(3.0);
+                let wn = w(name);
+                TextOutW(dc, xx, self.line_h + self.s(1.0), wn.as_ptr(), (wn.len() - 1) as i32);
+                xx += text_w(dc, name) + self.s(8.0);
+            }
+        }
+        runs.push((RECT { left: pl - 1, top: top - 1, right: pl + pw + 1, bottom: bot + 1 }, state));
+        neon.push(neon_of(state));
+        for (r, c) in dots {
+            runs.push((r, c));
+            neon.push(neon_of(c));
+        }
+    }
+
     /// Раз в 3 секунды смотрим, работает ли zapret (процесс winws).
     fn zapret_tick(&mut self) {
         if self.zapret_t.map_or(false, |t| t.elapsed().as_secs() < 3) {
@@ -987,6 +1071,11 @@ impl App {
         if self.zapret.0 != self.zapret_was {
             self.zapret_was = self.zapret.0;
             zapret::check_services(0);
+            if self.cfg.b("widget_zapret") && self.cfg.b("zapret_hide_off") {
+                // колонка появилась / пропала — ширина виджета другая
+                self.make_fonts();
+                self.place();
+            }
         }
         // внешний IP — чтобы был готов к открытию главного окна
         self.fetch_ext_ip();
@@ -1708,6 +1797,7 @@ fn main() {
             font_b: std::ptr::null_mut(),
             font_sym: std::ptr::null_mut(),
             sym_w: 0,
+            zw: 0,
             theme: theme_now,
             w: 100,
             h: 30,
