@@ -362,7 +362,7 @@ impl Ui {
 
     pub fn fill(&self, l: i32, t: i32, r: i32, b: i32, col: u32) {
         unsafe {
-            let br = CreateSolidBrush(cref(crate::theme::fix(col)));
+            let br = CreateSolidBrush(cref(crate::theme::fix_fill(col)));
             FillRect(self.dc, &RECT { left: l, top: t, right: r, bottom: b }, br);
             DeleteObject(br);
         }

@@ -220,7 +220,7 @@ impl<'a> Pen<'a> {
 
     fn fill(&self, l: i32, t: i32, r: i32, b: i32, col: u32) {
         unsafe {
-            let br = CreateSolidBrush(cref(crate::theme::fix(col)));
+            let br = CreateSolidBrush(cref(crate::theme::fix_fill(col)));
             let rc = RECT { left: l, top: t, right: r, bottom: b };
             FillRect(self.dc, &rc, br);
             DeleteObject(br);
@@ -820,7 +820,7 @@ impl App {
         // ---------------- нижние кнопки ----------------
         {
             // «⚙ Настройки» — слева внизу, под серверами CS2
-            let t = "⚙ Настройки";
+            let t = "Настройки";
             let tw = p.tw(F::Bold, t) + s(24.0);
             let col = if crate::style::is_old() { 0x2e7d32 } else { crate::style::primary() };
             let yb = m.ban + m.pad + m.ping_h + m.speed_h + m.reg_h + 3 * m.gap;

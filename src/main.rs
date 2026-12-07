@@ -841,7 +841,7 @@ impl App {
         menu::item(m, ID_STATS, "Статистика и графики", false);
         menu::item(m, ID_APPS, "Трафик по программам", false);
         menu::sep(m);
-        menu::item(m, ID_SETTINGS, "⚙ Настройки…", false);
+        menu::item(m, ID_SETTINGS, "Настройки…", false);
         menu::sep(m);
         menu::item(m, ID_EXIT, "Выход", false);
         let customs = self.cfg.custom_targets();
