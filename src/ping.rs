@@ -129,6 +129,10 @@ pub fn start(target: String) -> Shared {
     std::thread::spawn(move || {
         let pinger = Pinger::new();
         let mut refreshed = false;
+        // релеи, которые отвечают на пинг: потери считаем только по ним (часть релеев Valve
+        // на ICMP не отвечает вовсе — это не потери). Значение — сколько раз подряд молчал.
+        let mut alive: std::collections::HashMap<Ipv4Addr, u32> = std::collections::HashMap::new();
+        let mut alive_for = String::new();
         loop {
             let round = std::time::Instant::now();
             let (t, pops) = {
@@ -142,6 +146,10 @@ pub fn start(target: String) -> Shared {
                 continue;
             }
             let ips = targets(&pops, &t);
+            if alive_for != t {
+                alive.clear();
+                alive_for = t.clone();
+            }
             let port = split_addr(&t).1;
             let mut best: Option<f64> = None;
             let mut method = String::from("ICMP");
@@ -152,10 +160,27 @@ pub fn start(target: String) -> Shared {
                 let mut ms: Option<f64> = None;
                 for k in 0..3 {
                     let r = pinger.icmp(*ip, if k == 0 { 1000 } else { 600 });
-                    sent += 1;
-                    match r {
-                        Some(v) => ms = Some(ms.map_or(v, |m: f64| m.min(v))),
-                        None => lost += 1,
+                    // в потери идёт только первый пакет серии и только у релея, который отвечает:
+                    // 2-й и 3-й пакеты подряд сервер может отбросить сам (защита от частых пингов)
+                    if k == 0 {
+                        match (r.is_some(), alive.get_mut(ip)) {
+                            (true, _) => {
+                                alive.insert(*ip, 0);
+                                sent += 1;
+                            }
+                            (false, Some(miss)) => {
+                                *miss += 1;
+                                sent += 1;
+                                lost += 1;
+                                if *miss >= 10 {
+                                    alive.remove(ip); // релей перестал отвечать совсем — не считаем
+                                }
+                            }
+                            (false, None) => {}
+                        }
+                    }
+                    if let Some(v) = r {
+                        ms = Some(ms.map_or(v, |m: f64| m.min(v)));
                     }
                     if k == 0 && r.is_none() {
                         break; // на ICMP не отвечает — дальше пробуем порт игры
@@ -193,9 +218,11 @@ pub fn start(target: String) -> Shared {
                     while g.graph.len() > 300 {
                         g.graph.pop_front();
                     }
-                    // если ответил хоть один пакет — потерянные в этом замере считаем потерями
-                    let lost_now = if best.is_some() { lost } else { sent.max(1) };
-                    g.probes.push_back((sent.max(1), lost_now.min(sent.max(1))));
+                    // не ответил никто — замер потерян целиком; иначе — потери по отвечающим релеям
+                    let (sent, lost) = if best.is_some() { (sent, lost) } else { (sent.max(1), sent.max(1)) };
+                    if sent > 0 {
+                        g.probes.push_back((sent, lost.min(sent)));
+                    }
                     while g.probes.len() > 30 {
                         g.probes.pop_front();
                     }

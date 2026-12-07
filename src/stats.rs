@@ -630,14 +630,14 @@ impl App {
         {
             let n = 120usize;
             let data: Vec<(f64, f64)> = self.spd_hist.iter().cloned().collect();
-            let vmax = nice_max(data.iter().map(|(a, b)| a.max(*b)).fold(1024.0, f64::max) * 1.1);
+            let vmax = speed_scale(&data);
             let step = m.gw as f64 / (n - 1) as f64;
             let off = n - data.len().min(n);
             let gh = m.gh as f64;
             for (idx, col) in [(1usize, C_UP), (0, C_DOWN)] {
                 let pts: Vec<gp::PointF> = data.iter().enumerate().map(|(i, dv)| {
                     let v = if idx == 0 { dv.0 } else { dv.1 };
-                    pf(x0 as f64 + (off + i) as f64 * step, gy as f64 + gh - 3.0 - v / vmax * (gh - 8.0))
+                    pf(x0 as f64 + (off + i) as f64 * step, gy as f64 + gh - 3.0 - (v / vmax).min(1.0) * (gh - 8.0))
                 }).collect();
                 if pts.len() >= 2 {
                     if idx == 0 {
@@ -959,6 +959,10 @@ pub(crate) fn on_click(hwnd: HWND, hit: Hit) {
             }
         }
         Hit::CloseApp => {
+            if msg(hwnd, "Закрыть NetMeter полностью?\nВиджет пропадёт с панели задач до следующего запуска.",
+                   MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return;
+            }
             if let Some(h) = with_app(|a| a.hwnd) {
                 unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
             }
@@ -1233,7 +1237,7 @@ impl App {
             }
             let ey = ch - s(52.0);
             let rc = RECT { left: s(10.0), top: ey, right: m.side - s(10.0), bottom: ey + s(36.0) };
-            p.text(rc.left + s(14.0), rc.top + (s(36.0) - p.line_h(F::Norm)) / 2, "Выход", F::Norm, DIM, 0);
+            p.text(rc.left + s(14.0), rc.top + (s(36.0) - p.line_h(F::Norm)) / 2, "Закрыть NetMeter", F::Norm, DIM, 0);
             hits.push((rc, Hit::CloseApp));
             p.text(rc.left + s(14.0), ey - s(22.0), &format!("версия {}", crate::update::short(crate::update::CURRENT)), F::Small, DIM, 0);
         } else {
@@ -1267,7 +1271,7 @@ impl App {
             }
             // справа: «Настройки» и «Выход»
             let mut rx = cw - s(18.0);
-            for (t, hit, filled) in [("Выход", Hit::CloseApp, false), ("Настройки", Hit::Nav(5), true)] {
+            for (t, hit, filled) in [("Закрыть NetMeter", Hit::CloseApp, false), ("Настройки", Hit::Nav(5), true)] {
                 let label = if st.key == "hud" { crate::i18n::tr(t).to_uppercase() } else if st.key == "terminal" { crate::i18n::tr(t).to_lowercase() } else { crate::i18n::tr(t).into_owned() };
                 let tw = p.tw(F::Bold, &label) + s(20.0);
                 let (l, t2, r, b) = (rx - tw, oy + (m.top - s(30.0)) / 2, rx, oy + (m.top + s(30.0)) / 2);
@@ -1428,7 +1432,7 @@ impl App {
             let cy = self.dash_card(p, colx(0), y, w, m.r3, "Скорость — последние 2 минуты", c_down);
             p.text(colx(0) + w - s(16.0), y + s(12.0), "↓ загрузка · ↑ отдача", F::Small, DIM, 1);
             let data: Vec<(f64, f64)> = self.spd_hist.iter().cloned().collect();
-            let vmax = nice_max(data.iter().map(|(a, b)| a.max(*b)).fold(1024.0, f64::max) * 1.1);
+            let vmax = speed_scale(&data);
             let down: Vec<Option<f64>> = data.iter().map(|v| Some(v.0)).collect();
             let up: Vec<Option<f64>> = data.iter().map(|v| Some(v.1)).collect();
             let (gx, gy, gw, gh) = (colx(0) + s(16.0), cy + s(4.0), w - s(32.0), y + m.r3 - cy - s(18.0));
@@ -1611,7 +1615,11 @@ impl App {
         }
         let ey = y + h - s(48.0);
         let rc = RECT { left: x + s(10.0), top: ey, right: x + w - s(10.0), bottom: ey + ih };
-        let ex = match st.key { "hud" => "ВЫХОД".to_string(), "terminal" => "q выход".to_string(), _ => crate::i18n::tr("Выход").into_owned() };
+        let ex = match st.key {
+            "hud" => crate::i18n::tr("Закрыть NetMeter").to_uppercase(),
+            "terminal" => format!("q {}", crate::i18n::tr("Закрыть NetMeter").to_lowercase()),
+            _ => crate::i18n::tr("Закрыть NetMeter").into_owned(),
+        };
         p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &ex, F::Norm, DIM, 0);
         hits.push((rc, Hit::CloseApp));
         p.text(rc.left + s(16.0), ey - s(20.0), &format!("{} {}", crate::i18n::tr("версия"), crate::update::short(crate::update::CURRENT)), F::Small, DIM, 0);
@@ -1634,6 +1642,19 @@ fn make_fonts(sc: f64) -> Fonts {
 }
 
 impl App {
+}
+
+/// Масштаб графика скорости по обычному уровню: редкий всплеск не сжимает остальное в линию —
+/// его верхушка обрезается краем графика.
+fn speed_scale(data: &[(f64, f64)]) -> f64 {
+    let mut v: Vec<f64> = data.iter().map(|(a, b)| a.max(*b)).collect();
+    if v.is_empty() {
+        return nice_max(1024.0);
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let max = *v.last().unwrap();
+    let p90 = v[(v.len() * 9 / 10).min(v.len() - 1)];
+    nice_max((max * 1.1).min((p90 * 3.0).max(1024.0 * 64.0)).max(1024.0))
 }
 
 fn mix(a: u32, b: u32, t: f64) -> u32 {

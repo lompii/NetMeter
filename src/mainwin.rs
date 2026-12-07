@@ -120,11 +120,7 @@ pub fn create(page: usize) {
         };
         match nav_hit {
             Some(Hit::Nav(i)) => page = i as usize,
-            Some(Hit::CloseApp) => {
-                if let Some(h) = with_app(|a| a.hwnd) {
-                    unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
-                }
-            }
+            Some(Hit::CloseApp) => crate::stats::on_click(u.hwnd, Hit::CloseApp),
             _ => {}
         }
         let cx = side + pad;

@@ -85,6 +85,7 @@ const PAIRS: &[(&str, &str)] = &[
     // ---- главное окно (страницы) и zapret
     ("Показывать сразу при запуске NetMeter (иначе — по сочетанию клавиш)", "Show right after NetMeter starts (otherwise — by hotkey)"),
     ("Показать / скрыть оверлей:", "Show / hide overlay:"),
+    ("Закрыть NetMeter полностью?\nВиджет пропадёт с панели задач до следующего запуска.", "Close NetMeter completely?\nThe widget will disappear from the taskbar until the next start."),
     ("Обход блокировок работает (winws запущен).", "Bypass is running (winws started)."),
     ("Обход блокировок выключен (winws не запущен).", "Bypass is off (winws not running)."),
     ("Zapret Desk не найден — укажите, где он лежит.", "Zapret Desk not found — choose where it is."),
