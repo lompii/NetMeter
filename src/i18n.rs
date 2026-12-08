@@ -85,6 +85,7 @@ const PAIRS: &[(&str, &str)] = &[
     // ---- главное окно (страницы) и zapret
     ("Показывать сразу при запуске NetMeter (иначе — по сочетанию клавиш)", "Show right after NetMeter starts (otherwise — by hotkey)"),
     ("Показать / скрыть оверлей:", "Show / hide overlay:"),
+    ("С Новым годом", "Happy New Year"), ("Зима", "Winter"), ("Весна", "Spring"), ("Лето", "Summer"), ("Осень", "Autumn"),
     ("Zapret Desk — Discord и YouTube без блокировок", "Zapret Desk — Discord and YouTube unblocked"),
     ("Программа для обхода блокировок и замедления Discord и YouTube (для России).", "An app that bypasses Discord and YouTube blocking and throttling (for Russia)."),
     ("Внутри — проверенные сборки zapret: Flowseal zapret-discord-youtube и bol-van zapret.", "Uses proven zapret builds: Flowseal zapret-discord-youtube and bol-van zapret."),
