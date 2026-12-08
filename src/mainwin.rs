@@ -86,6 +86,7 @@ pub fn create(page: usize) {
     }
     let festive = with_app(|a| a.theme.festive()).unwrap_or(false);
     let theme_key = with_app(|a| a.theme.key).unwrap_or("classic");
+    let win_bg = with_app(|a| a.wt().bg).unwrap_or(0x1b1f25);
     let mut page = page.min(PAGES.len() - 1);
     let mut reopen = false;
     let mut period = 0usize;
@@ -108,9 +109,9 @@ pub fn create(page: usize) {
         let sc = ui::scale();
         let s = |v: f64| (v * sc).round() as i32;
         let (fw, pad) = (u.form_w(), u.pad());
-        let ban = if festive { s(64.0) } else { 0 };
+        let ban = if festive { s(56.0) } else { 0 };
         if festive {
-            let b = banner.get_or_insert_with(|| crate::banner::Banner::new(theme_key, fw, ban, sc));
+            let b = banner.get_or_insert_with(|| crate::banner::Banner::new(theme_key, fw, ban, sc).styled(crate::style::get().key, win_bg));
             b.tick();
             u.canvas::<()>(|dc| {
                 b.draw(dc);
