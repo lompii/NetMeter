@@ -13,6 +13,8 @@ use desk::util::w;
 
 /// Готовая картинка: BGRA, ширина, высота.
 pub type Shot = (Vec<u8>, u32, u32);
+/// Картинка и где на экране была область.
+pub type Pick = (Shot, RECT);
 
 struct St {
     x0: i32,
@@ -23,7 +25,7 @@ struct St {
     dim: HBITMAP,
     a: Option<POINT>,
     b: POINT,
-    done: Option<Box<dyn FnOnce(Option<Shot>)>>,
+    done: Option<Box<dyn FnOnce(Option<Pick>)>>,
 }
 
 thread_local! {
@@ -31,7 +33,7 @@ thread_local! {
 }
 
 /// Показать выделение; по завершении вызвать `done` (None — отменили).
-pub fn select(done: Box<dyn FnOnce(Option<Shot>)>) {
+pub fn select(done: Box<dyn FnOnce(Option<Pick>)>) {
     unsafe {
         if ST.with(|s| s.borrow().is_some()) {
             return;
@@ -89,7 +91,19 @@ unsafe fn finish(h: HWND, ok: bool) {
     DestroyWindow(h);
     let Some(mut st) = st else { return };
     let r = rect(&st);
-    let res = if ok && r.right - r.left >= 4 && r.bottom - r.top >= 4 { Some(crop(&st, r)) } else { None };
+    let res = if ok && r.right - r.left >= 4 && r.bottom - r.top >= 4 {
+        let scr = RECT { left: r.left + st.x0, top: r.top + st.y0, right: r.right + st.x0, bottom: r.bottom + st.y0 };
+        let sdc = GetDC(std::ptr::null_mut());
+        let src = CreateCompatibleDC(sdc);
+        let o = SelectObject(src, st.shot);
+        let shot = scale_out(src, r);
+        SelectObject(src, o);
+        DeleteDC(src);
+        ReleaseDC(std::ptr::null_mut(), sdc);
+        Some((shot, scr))
+    } else {
+        None
+    };
     DeleteObject(st.shot);
     DeleteObject(st.dim);
     if let Some(f) = st.done.take() {
@@ -97,14 +111,31 @@ unsafe fn finish(h: HWND, ok: bool) {
     }
 }
 
-/// Вырезать область. Мелкий текст OCR читает плохо — маленькие области увеличиваем в 2–3 раза.
-unsafe fn crop(st: &St, r: RECT) -> Shot {
+/// Снимок области экрана прямо сейчас (для живого перевода). Окна с исключением из захвата
+/// (наша плашка с переводом) в снимок не попадают.
+pub fn grab(r: RECT) -> Shot {
+    unsafe {
+        let sdc = GetDC(std::ptr::null_mut());
+        let mem = CreateCompatibleDC(sdc);
+        let (w_, h_) = (r.right - r.left, r.bottom - r.top);
+        let bmp = CreateCompatibleBitmap(sdc, w_, h_);
+        let o = SelectObject(mem, bmp);
+        BitBlt(mem, 0, 0, w_, h_, sdc, r.left, r.top, SRCCOPY | CAPTUREBLT);
+        let shot = scale_out(mem, RECT { left: 0, top: 0, right: w_, bottom: h_ });
+        SelectObject(mem, o);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(std::ptr::null_mut(), sdc);
+        shot
+    }
+}
+
+/// Вырезать область из DC. Мелкий текст OCR читает плохо — маленькие области увеличиваем в 2–3 раза.
+unsafe fn scale_out(src: HDC, r: RECT) -> Shot {
     let (cw, ch) = (r.right - r.left, r.bottom - r.top);
     let k = if ch < 60 { 3 } else if ch < 200 { 2 } else { 1 };
     let (ow, oh) = (cw * k, ch * k);
     let sdc = GetDC(std::ptr::null_mut());
-    let src = CreateCompatibleDC(sdc);
-    let o1 = SelectObject(src, st.shot);
     let dst = CreateCompatibleDC(sdc);
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -125,8 +156,6 @@ unsafe fn crop(st: &St, r: RECT) -> Shot {
     SelectObject(dst, o2);
     DeleteObject(dib);
     DeleteDC(dst);
-    SelectObject(src, o1);
-    DeleteDC(src);
     ReleaseDC(std::ptr::null_mut(), sdc);
     (px, ow as u32, oh as u32)
 }

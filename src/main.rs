@@ -173,6 +173,9 @@ struct App {
     sym_w: i32,
     /// ширина колонки zapret справа (0 — не показываем)
     zw: i32,
+    /// Replay Desk: (буфер идёт, пишется видео) и ширина метки REC справа
+    rec: (bool, bool),
+    rw: i32,
     theme: &'static theme::Theme,
     w: i32,
     h: i32,
@@ -281,9 +284,11 @@ impl App {
                     pill("zapret").max(dots)
                 } + self.s(10.0); // отступ от трафика
             }
+            // метка REC (Replay Desk) — узкая колонка у самого правого края
+            self.rw = if self.rec_shown() { self.s(16.0) } else { 0 };
             DeleteDC(dc);
             let pad = self.s(6.0);
-            self.w = pad * 2 + self.sym_w + (self.col_icon + self.s(3.0) + self.col_val) * 2 + self.s(6.0) + self.zw;
+            self.w = pad * 2 + self.sym_w + (self.col_icon + self.s(3.0) + self.col_val) * 2 + self.s(6.0) + self.zw + self.rw;
             self.h = self.line_h * 2 + self.s(2.0);
         }
     }
@@ -638,7 +643,10 @@ impl App {
                 neon.push(neon_pair(&texts[i - i % 2].0, texts[i - i % 2].1, self.light));
             }
             if self.zw > 0 {
-                self.draw_zapret(dc, w_ - self.s(6.0) - self.zw + self.s(10.0), &mut runs, &mut neon);
+                self.draw_zapret(dc, w_ - self.s(6.0) - self.rw - self.zw + self.s(10.0), &mut runs, &mut neon);
+            }
+            if self.rw > 0 {
+                self.draw_rec(dc, w_ - self.s(6.0) - self.rw, &mut runs, &mut neon);
             }
             if self.hud_bar() {
                 // HUD: полоска цвета интерфейса слева
@@ -754,6 +762,7 @@ impl App {
         self.auto_tick();
         mainwin::set_host(self.hwnd);
         self.zapret_tick();
+        self.replay_tick();
         self.apps_tick();
         self.update_tick();
         self.lan_tick();
@@ -1042,6 +1051,78 @@ impl App {
     /// Полоска цвета интерфейса слева у виджета (HUD).
     fn hud_bar(&self) -> bool {
         style::get().key == "hud" && self.cfg.s("skin").is_empty()
+    }
+
+    fn rec_shown(&self) -> bool {
+        (self.rec.0 || self.rec.1) && self.cfg.v.get("widget_rec").and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    /// Метка Replay Desk: сверху точка (красная мигает — идёт запись видео, серая — работает буфер
+    /// повторов), под ней «REC» сверху вниз.
+    unsafe fn draw_rec(&self, dc: HDC, x: i32, runs: &mut Vec<(RECT, Rgb)>, neon: &mut Vec<(Rgb, Rgb)>) {
+        use windows_sys::Win32::Graphics::GdiPlus as gp;
+        let recording = self.rec.1;
+        let blink = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) / 600 % 2 == 0;
+        let col = if recording {
+            if blink { Rgb(0xff, 0x3b, 0x3b) } else { Rgb(0x9c, 0x22, 0x22) }
+        } else {
+            Rgb(0x9e, 0x9e, 0x9e)
+        };
+        let cw = self.rw;
+        let d = self.s(7.0);
+        let (dx, dy) = (x + (cw - d) / 2, self.s(3.0));
+        let mut g = std::ptr::null_mut();
+        gp::GdipCreateFromHDC(dc, &mut g);
+        gp::GdipSetSmoothingMode(g, gp::SmoothingModeAntiAlias);
+        let mut white = std::ptr::null_mut();
+        gp::GdipCreateSolidFill(0xffff_ffff, &mut white);
+        gp::GdipFillEllipse(g, white as *mut gp::GpBrush, dx as f32, dy as f32, d as f32, d as f32);
+        gp::GdipDeleteBrush(white as *mut gp::GpBrush);
+        gp::GdipDeleteGraphics(g);
+        GdiFlush();
+        runs.push((RECT { left: dx - 1, top: dy - 1, right: dx + d + 1, bottom: dy + d + 1 }, col));
+        neon.push((col, col));
+        // «REC» сверху вниз: шрифт, повёрнутый на 270°
+        let face = w("Segoe UI");
+        let f = CreateFontW(-self.s(8.0), 0, 2700, 2700, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+        let of = SelectObject(dc, f);
+        let t = w("REC");
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(dc, t.as_ptr(), 3, &mut sz);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let ty = dy + d + self.s(3.0);
+        // при повороте на 270° «верх» букв смотрит вправо: опорная точка — справа сверху
+        let tx = x + (cw + sz.cy) / 2;
+        TextOutW(dc, tx, ty, t.as_ptr(), 3);
+        SelectObject(dc, of);
+        DeleteObject(f);
+        let tcol = if recording { Rgb(0xff, 0x5a, 0x5a) } else { Rgb(0x9e, 0x9e, 0x9e) };
+        runs.push((RECT { left: tx - sz.cy - 1, top: ty - 1, right: tx + 1, bottom: ty + sz.cx + 1 }, tcol));
+        neon.push((tcol, tcol));
+    }
+
+    /// Состояние Replay Desk из заголовка его скрытого окна («ReplayDesk:буфер:запись»).
+    fn replay_tick(&mut self) {
+        let st = unsafe {
+            let h = FindWindowW(w("ReplayDeskHost").as_ptr(), std::ptr::null());
+            if h.is_null() {
+                (false, false)
+            } else {
+                let mut buf = [0u16; 64];
+                let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+                let t = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let p: Vec<&str> = t.split(':').collect();
+                (p.get(1) == Some(&"1"), p.get(2) == Some(&"1"))
+            }
+        };
+        if st != self.rec {
+            let was = self.rec_shown();
+            self.rec = st;
+            if was != self.rec_shown() {
+                self.make_fonts();
+                self.place();
+            }
+        }
     }
 
     /// Показывать ли колонку zapret на виджете.
@@ -1873,6 +1954,8 @@ fn main() {
             font_sym: std::ptr::null_mut(),
             sym_w: 0,
             zw: 0,
+            rec: (false, false),
+            rw: 0,
             theme: theme_now,
             w: 100,
             h: 30,

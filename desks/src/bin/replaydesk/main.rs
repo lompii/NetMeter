@@ -21,6 +21,40 @@ const HK_30: i32 = 1;
 const HK_60: i32 = 2;
 const HK_REC: i32 = 3;
 const VK_F10: u16 = 0x79;
+pub const EV_HOTKEYS: usize = 8;
+
+/// Действия с горячими клавишами: (id, ключ настроек, по умолчанию, что делает).
+const HOTKEYS: [(i32, &str, Hk, &str); 3] = [
+    (HK_30, "hk_30", Hk::ctrl_alt(VK_F8), "сохранить 30 секунд"),
+    (HK_60, "hk_60", Hk::ctrl_alt(VK_F9), "сохранить 60 секунд"),
+    (HK_REC, "hk_rec", Hk::ctrl_alt(VK_F10), "начать / остановить запись видео"),
+];
+
+/// Зарегистрировать сочетания из настроек; вернуть занятые другими программами.
+fn register_all(h: HWND) -> Vec<String> {
+    let mut busy = Vec::new();
+    for (id, key, def, _) in HOTKEYS {
+        let hk = cfg_hk(key, def);
+        if !register(h, id, hk) {
+            busy.push(hk.name());
+        }
+    }
+    busy
+}
+
+fn hk_name(i: usize) -> String {
+    cfg_hk(HOTKEYS[i].1, HOTKEYS[i].2).name()
+}
+
+/// Состояние для NetMeter (метка REC на виджете): в заголовке скрытого окна.
+fn publish_state() {
+    let h = HOST.load(Ordering::Relaxed);
+    if h != 0 {
+        let st = engine::status();
+        let t = format!("ReplayDesk:{}:{}", st.running as u8, engine::recording().is_some() as u8);
+        unsafe { SetWindowTextW(h as HWND, desk::util::w(&t).as_ptr()) };
+    }
+}
 const VK_F8: u16 = 0x77;
 const VK_F9: u16 = 0x78;
 
@@ -64,7 +98,8 @@ fn main() {
     let host = host_window(CLASS, Box::new(host_proc));
     HOST.store(host as isize, Ordering::Relaxed);
     tray_add(host, "Replay Desk");
-    let hk = hotkey(host, HK_30, VK_F8) & hotkey(host, HK_60, VK_F9) & hotkey(host, HK_REC, VK_F10);
+    publish_state();
+    let busy = register_all(host);
     if let Some(ff) = engine::find_ffmpeg() {
         engine::probe(ff);
     }
@@ -81,8 +116,8 @@ fn main() {
             wake(EV_REDRAW);
         });
     }
-    if !hk {
-        notify(host, "Replay Desk", "Ctrl+Alt+F8 / F9 / F10 заняты другой программой — пользуйся кнопками в окне.");
+    if !busy.is_empty() {
+        notify(host, "Replay Desk", &format!("{} заняты другой программой — смени их в «Настройках».", busy.join(", ")));
     }
     if !autostart {
         open_window(0);
@@ -165,7 +200,13 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                 }
                 EV_ERROR => notify(h, "Replay Desk", &engine::status().error),
-                EV_REC_START => notify(h, "Запись видео", "Идёт запись. Остановить — Ctrl+Alt+F10."),
+                EV_REC_START => notify(h, "Запись видео", &format!("Идёт запись. Остановить — {}.", hk_name(2))),
+                EV_HOTKEYS => {
+                    let busy = register_all(h);
+                    if !busy.is_empty() {
+                        notify(h, "Replay Desk", &format!("{} занято другой программой — выбери другое сочетание.", busy.join(", ")));
+                    }
+                }
                 EV_VIDEO_SAVED => {
                     if let Some(p) = engine::status().last_clip {
                         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -176,6 +217,7 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 EV_ERROR_UP => notify(h, "Не удалось загрузить", &cloud::UP.lock().unwrap().error),
                 _ => {}
             }
+            publish_state();
             let st = engine::status();
             tray_tip(h, if engine::recording().is_some() { "Replay Desk — идёт запись видео" }
                         else if st.running { "Replay Desk — буфер идёт" } else { "Replay Desk — буфер выключен" });
@@ -245,6 +287,8 @@ fn open_window(tab: usize) {
     let mut nick = cfg_s("cloud_nick");
     let mut url = cfg_s("cloud_url");
     let mut cloud_msg = String::new();
+    let mut capturing: Option<usize> = None;
+    let mut wins: Vec<String> = Vec::new();
     let hwnd = ui::open_ex("Replay Desk", 560.0, 500, false, Box::new(move |u| {
         let want = TAB.swap(-1, Ordering::Relaxed);
         if want >= 0 {
@@ -331,7 +375,7 @@ fn open_window(tab: usize) {
                     u.gap(8.0);
                 }
                 if clips.is_empty() {
-                    u.text("Клипов пока нет. Ctrl+Alt+F8 — 30 секунд, Ctrl+Alt+F9 — минута, Ctrl+Alt+F10 — запись видео.", ui::DIM);
+                    u.text(&format!("Клипов пока нет. {} — 30 секунд, {} — минута, {} — запись видео.", hk_name(0), hk_name(1), hk_name(2)), ui::DIM);
                 }
                 for (p, size, t) in clips {
                     let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -383,6 +427,50 @@ fn open_window(tab: usize) {
                 u.gap(2.0);
                 u.text("Наушники и другие устройства подхватываются сами — перезапускать буфер не нужно.", ui::DIM);
                 u.gap(12.0);
+                u.section("Что записывать");
+                let src = cfg_n("src", 0.0) as usize;
+                if let Some(i) = u.choice(&["Весь экран", "Один монитор", "Окно игры или программы"], Some(src.min(2))) {
+                    cfg_set("src", json!(i));
+                    if i == 2 {
+                        wins = desk::common::windows_list().into_iter().map(|(t, _)| t).collect();
+                    }
+                }
+                u.gap(4.0);
+                match src {
+                    1 => {
+                        let mons = desk::common::monitors();
+                        let names: Vec<String> = mons.iter().enumerate()
+                            .map(|(i, r)| format!("{}{} — {}×{}", i + 1, if i == 0 { " (основной)" } else { "" }, r.right - r.left, r.bottom - r.top)).collect();
+                        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                        if let Some(i) = u.choice(&refs, Some((cfg_n("src_mon", 0.0) as usize).min(names.len().saturating_sub(1)))) {
+                            cfg_set("src_mon", json!(i));
+                        }
+                    }
+                    2 => {
+                        let cur = cfg_s("src_win");
+                        if wins.is_empty() {
+                            wins = desk::common::windows_list().into_iter().map(|(t, _)| t).collect();
+                        }
+                        u.text(if cur.is_empty() { "Выбери окно:".to_string() } else { format!("Записывается: {cur}") }.as_str(),
+                               if cur.is_empty() { ui::FG } else { ui::GOOD });
+                        u.gap(4.0);
+                        for t in wins.iter().filter(|t| !t.starts_with("Replay Desk")).take(10) {
+                            let short: String = t.chars().take(60).collect();
+                            if u.list_row(&short, "", ui::FG, *t == cur) {
+                                cfg_set("src_win", json!(t));
+                            }
+                        }
+                        if u.button("Обновить список окон", false) {
+                            wins = desk::common::windows_list().into_iter().map(|(t, _)| t).collect();
+                        }
+                        u.gap(2.0);
+                        u.text("Для игр включи «Быстрый (DXGI)» ниже — так окно игры не будет чёрным. Окно должно быть открыто, когда включается буфер.", ui::DIM);
+                    }
+                    _ => {}
+                }
+                u.gap(2.0);
+                u.text("Это касается и повторов, и записи видео.", ui::DIM);
+                u.gap(12.0);
                 u.section("Видео");
                 u.text("Размер", ui::FG);
                 if let Some(i) = u.choice(&["720p", "1080p", "Как на экране"], Some(cfg_n("res", 1.0) as usize)) {
@@ -418,9 +506,34 @@ fn open_window(tab: usize) {
             // ---------- настройки
             2 => {
                 u.section("Горячие клавиши");
-                u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
-                u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
-                u.list_row("Ctrl + Alt + F10", "начать / остановить запись видео", ui::FG, false);
+                for (i, (_, key, def, what)) in HOTKEYS.iter().enumerate() {
+                    if capturing == Some(i) {
+                        u.list_row("Нажми сочетание…", "Esc — отмена", ui::GOOD, true);
+                        match capture_hotkey() {
+                            Some(Some(hk)) => {
+                                // то же сочетание у другого действия — не даём
+                                let dup = HOTKEYS.iter().enumerate().any(|(j, (_, k, d, _))| j != i && cfg_hk(k, *d) == hk);
+                                if !dup {
+                                    cfg_set_hk(key, hk);
+                                    wake(EV_HOTKEYS);
+                                }
+                                capturing = None;
+                            }
+                            Some(None) => capturing = None,
+                            None => {}
+                        }
+                    } else if u.list_row(&cfg_hk(key, *def).name(), what, ui::FG, false) {
+                        capturing = Some(i);
+                    }
+                }
+                u.gap(2.0);
+                u.text("Нажми на строку, чтобы задать своё сочетание.", ui::DIM);
+                if u.button("Вернуть Ctrl+Alt+F8 / F9 / F10", false) {
+                    for (_, key, def, _) in HOTKEYS {
+                        cfg_set_hk(key, def);
+                    }
+                    wake(EV_HOTKEYS);
+                }
                 u.gap(10.0);
                 u.section("Папка для клипов");
                 u.text(&engine::clips_dir().display().to_string(), ui::DIM);
@@ -515,7 +628,7 @@ fn open_window(tab: usize) {
         }
         // часто обновляем, пока что-то происходит (индикаторы звука, загрузка)
         let busy = rec.is_some() || engine::EXPORTING.load(Ordering::Relaxed) || st.running && tab == 1 || st.saving || cloud::UP.lock().unwrap().busy || engine::DL.lock().unwrap().running;
-        u.set_tick(if busy { 100 } else { 1000 });
+        u.set_tick(if capturing.is_some() { 40 } else if busy { 100 } else { 1000 });
         true
     }));
     WIN.store(hwnd as isize, Ordering::Relaxed);

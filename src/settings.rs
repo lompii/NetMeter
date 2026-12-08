@@ -704,13 +704,23 @@ pub(crate) fn replay_body(u: &mut ui::Ui) {
         u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
         u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
         u.list_row("Ctrl + Alt + F10", "начать / остановить запись видео", ui::FG, false);
+        u.gap(2.0);
+        u.text("Сочетания можно поменять в самом Replay Desk → «Настройки».", ui::DIM);
+        u.gap(12.0);
+        u.section("На виджете");
+        let mut v = with_app(|a| a.cfg.v.get("widget_rec").and_then(|v| v.as_bool()).unwrap_or(true)).unwrap_or(true);
+        if u.check("Метка REC справа: красная точка — идёт запись видео, серая — работает буфер", &mut v) {
+            set("widget_rec", json!(v));
+            widget_restyle();
+        }
     }
 }
 
 /// Страница Translate Desk (перевод с экрана и из буфера обмена).
 pub(crate) fn translate_body(u: &mut ui::Ui) {
     let about = ["Выделяешь область экрана — программа распознаёт текст и переводит.",
-                 "Переводит и скопированный текст: Ctrl+Alt+Y.",
+                 "Переводит и скопированный текст: Ctrl+Alt+Y. Перевод — плашкой прямо на экране.",
+                 "Живой перевод: выбранная область (например, чат в игре) переводится сама каждые пару секунд.",
                  "Текст распознаётся на компьютере (OCR Windows), перевод — Google.",
                  "Перевод сразу копируется, последние переводы хранятся в истории."];
     if crate::extras::page(u, &crate::extras::TRANSLATE, &about, "").is_some() {
@@ -718,5 +728,8 @@ pub(crate) fn translate_body(u: &mut ui::Ui) {
         u.section("Горячие клавиши");
         u.list_row("Ctrl + Alt + T", "перевести область экрана", ui::FG, false);
         u.list_row("Ctrl + Alt + Y", "перевести скопированное", ui::FG, false);
+        u.list_row("Ctrl + Alt + L", "живой перевод области: вкл / выкл", ui::FG, false);
+        u.gap(2.0);
+        u.text("Сочетания можно поменять в самом Translate Desk → «Настройки».", ui::DIM);
     }
 }

@@ -400,3 +400,177 @@ pub fn app_dir() -> PathBuf {
 pub fn json_of(b: &[u8]) -> Value {
     serde_json::from_slice(b).unwrap_or(Value::Null)
 }
+
+// ------------------------------------------------------------------ свои горячие клавиши
+
+/// Сочетание: модификаторы MOD_* и клавиша.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Hk {
+    pub mods: u32,
+    pub vk: u16,
+}
+
+impl Hk {
+    pub const fn ctrl_alt(vk: u16) -> Hk {
+        Hk { mods: MOD_CONTROL | MOD_ALT, vk }
+    }
+
+    pub fn name(&self) -> String {
+        let mut s = String::new();
+        if self.mods & MOD_CONTROL != 0 {
+            s.push_str("Ctrl + ");
+        }
+        if self.mods & MOD_ALT != 0 {
+            s.push_str("Alt + ");
+        }
+        if self.mods & MOD_SHIFT != 0 {
+            s.push_str("Shift + ");
+        }
+        if self.mods & MOD_WIN != 0 {
+            s.push_str("Win + ");
+        }
+        s.push_str(&vk_name(self.vk));
+        s
+    }
+}
+
+/// Сочетание из настроек (или по умолчанию).
+pub fn cfg_hk(key: &str, def: Hk) -> Hk {
+    let v = cfg_get(key);
+    match (v["m"].as_u64(), v["k"].as_u64()) {
+        (Some(m), Some(k)) if k > 0 => Hk { mods: m as u32, vk: k as u16 },
+        _ => def,
+    }
+}
+
+pub fn cfg_set_hk(key: &str, hk: Hk) {
+    cfg_set(key, json!({ "m": hk.mods, "k": hk.vk }));
+}
+
+pub fn register(hwnd: HWND, id: i32, hk: Hk) -> bool {
+    unsafe {
+        UnregisterHotKey(hwnd, id);
+        RegisterHotKey(hwnd, id, hk.mods | MOD_NOREPEAT, hk.vk as u32) != 0
+    }
+}
+
+/// Имя клавиши по-человечески: F8, T, 5, Num 1, Пробел…
+pub fn vk_name(vk: u16) -> String {
+    match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6f),
+        0x30..=0x39 | 0x41..=0x5a => (vk as u8 as char).to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x20 => "Пробел".into(),
+        0x2c => "PrintScreen".into(),
+        0x13 => "Pause".into(),
+        0x91 => "ScrollLock".into(),
+        0x2d => "Insert".into(),
+        0x2e => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0xc0 => "`".into(),
+        _ => format!("#{vk}"),
+    }
+}
+
+/// Ловит нажатое сочетание (вызывать каждый кадр, пока идёт «нажми клавиши»).
+/// Some(None) — нажали Esc (отмена), Some(Some(hk)) — поймали, None — ещё ждём.
+pub fn capture_hotkey() -> Option<Option<Hk>> {
+    unsafe {
+        let down = |k: i32| GetAsyncKeyState(k) as u16 & 0x8000 != 0;
+        if down(0x1b) {
+            return Some(None);
+        }
+        let mut mods = 0;
+        if down(0x11) {
+            mods |= MOD_CONTROL;
+        }
+        if down(0x12) {
+            mods |= MOD_ALT;
+        }
+        if down(0x10) {
+            mods |= MOD_SHIFT;
+        }
+        if down(0x5b) || down(0x5c) {
+            mods |= MOD_WIN;
+        }
+        for vk in 0x08..=0xfe_i32 {
+            if matches!(vk, 0x10..=0x12 | 0x14 | 0x1b | 0x5b | 0x5c | 0xa0..=0xa5 | 0x01..=0x06) {
+                continue;
+            }
+            if down(vk) {
+                let fkey = (0x70..=0x87).contains(&vk) || matches!(vk, 0x13 | 0x2c | 0x91);
+                // одна буква без Ctrl/Alt мешала бы печатать — нужен модификатор (F-клавиши можно и так)
+                if mods == 0 && !fkey {
+                    return None;
+                }
+                return Some(Some(Hk { mods, vk: vk as u16 }));
+            }
+        }
+        None
+    }
+}
+
+// ------------------------------------------------------------------ мониторы и окна
+
+/// Мониторы: прямоугольники в координатах экрана, основной — первым.
+pub fn monitors() -> Vec<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp as *mut Vec<(RECT, bool)>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(m, &mut mi) != 0 {
+            v.push((mi.rcMonitor, mi.dwFlags & 1 != 0));
+        }
+        1
+    }
+    let mut v: Vec<(RECT, bool)> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(cb), &mut v as *mut _ as LPARAM) };
+    v.sort_by_key(|(r, primary)| (!*primary, r.left, r.top));
+    v.into_iter().map(|(r, _)| r).collect()
+}
+
+/// Видимые окна программ (для выбора «что записывать»): (заголовок, окно).
+pub fn windows_list() -> Vec<(String, HWND)> {
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp as *mut Vec<(String, HWND)>);
+        if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() {
+            return 1;
+        }
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ex & WS_EX_TOOLWINDOW != 0 {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, 14, &mut cloaked as *mut u32 as _, 4);
+        if cloaked != 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 {
+            let t = String::from_utf16_lossy(&buf[..n as usize]);
+            if t != "Program Manager" {
+                v.push((t, h));
+            }
+        }
+        1
+    }
+    let mut v: Vec<(String, HWND)> = Vec::new();
+    unsafe { EnumWindows(Some(cb), &mut v as *mut _ as LPARAM) };
+    v
+}
+
+/// Прямоугольник окна без невидимых рамок Windows 10/11.
+pub fn window_rect(h: HWND) -> Option<RECT> {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, 9, &mut r as *mut RECT as _, std::mem::size_of::<RECT>() as u32) == 0 {
+            return Some(r);
+        }
+        (GetWindowRect(h, &mut r) != 0).then_some(r)
+    }
+}

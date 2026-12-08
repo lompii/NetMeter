@@ -285,13 +285,12 @@ pub fn start() {
     let audio = sys || mic;
 
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostats".into()];
-    if cfg_n("capture", 0.0) as i32 == 1 {
-        // DXGI: быстрее и меньше грузит игру, но нужен Windows 10 и нет курсора в некоторых играх
-        a.extend(["-f", "lavfi", "-i"].map(String::from));
-        a.push(format!("ddagrab=output_idx=0:framerate={fps}:draw_mouse=1,hwdownload,format=bgra"));
-    } else {
-        a.extend(["-thread_queue_size", "512", "-f", "gdigrab", "-draw_mouse", "1"].map(String::from));
-        a.extend(["-framerate".into(), fps.to_string(), "-i".into(), "desktop".into()]);
+    match source_args(fps) {
+        Ok(v) => a.extend(v),
+        Err(e) => {
+            set_err(e);
+            return;
+        }
     }
     if audio {
         a.extend(["-thread_queue_size", "2048", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"].map(String::from));
@@ -365,6 +364,62 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Что записывать: 0 — весь экран (все мониторы), 1 — один монитор, 2 — одно окно.
+/// Окно через DXGI берётся вырезкой из его монитора — так пишутся и игры, которые
+/// обычный захват показывает чёрными.
+fn source_args(fps: i32) -> Result<Vec<String>, String> {
+    let dxgi = cfg_n("capture", 0.0) as i32 == 1;
+    let mons = desk::common::monitors();
+    let src = cfg_n("src", 0.0) as i32;
+    let even = |v: i32| v & !1;
+    let gdi = |extra: Vec<String>, input: String| {
+        let mut v: Vec<String> = ["-thread_queue_size", "512", "-f", "gdigrab", "-draw_mouse", "1"].map(String::from).to_vec();
+        v.extend(["-framerate".into(), fps.to_string()]);
+        v.extend(extra);
+        v.extend(["-i".into(), input]);
+        v
+    };
+    let dda = |idx: usize, crop: Option<(i32, i32, i32, i32)>| {
+        let mut f = format!("ddagrab=output_idx={idx}:framerate={fps}:draw_mouse=1");
+        if let Some((x, y, w, h)) = crop {
+            f.push_str(&format!(":offset_x={x}:offset_y={y}:video_size={w}x{h}"));
+        }
+        f.push_str(",hwdownload,format=bgra");
+        vec!["-f".into(), "lavfi".into(), "-i".into(), f]
+    };
+    match src {
+        1 => {
+            let i = (cfg_n("src_mon", 0.0) as usize).min(mons.len().saturating_sub(1));
+            let r = mons.get(i).ok_or("монитор не найден")?;
+            Ok(if dxgi {
+                dda(i, None)
+            } else {
+                gdi(vec!["-offset_x".into(), r.left.to_string(), "-offset_y".into(), r.top.to_string(),
+                         "-video_size".into(), format!("{}x{}", even(r.right - r.left), even(r.bottom - r.top))], "desktop".into())
+            })
+        }
+        2 => {
+            let title = cfg_s("src_win");
+            let h = desk::common::windows_list().into_iter().find(|(t, _)| *t == title).map(|(_, h)| h)
+                .ok_or_else(|| format!("Окно «{title}» не найдено — открой его или выбери другое в «Записи»."))?;
+            if dxgi {
+                let r = desk::common::window_rect(h).ok_or("не удалось узнать размер окна")?;
+                let (i, m) = mons.iter().enumerate()
+                    .find(|(_, m)| r.left + 8 >= m.left && r.left < m.right && r.top + 8 >= m.top && r.top < m.bottom)
+                    .ok_or("окно за пределами мониторов")?;
+                let x = (r.left - m.left).max(0);
+                let y = (r.top - m.top).max(0);
+                let w = even((r.right.min(m.right) - m.left - x).max(16));
+                let hh = even((r.bottom.min(m.bottom) - m.top - y).max(16));
+                Ok(dda(i, Some((x, y, w, hh))))
+            } else {
+                Ok(gdi(vec![], format!("title={title}")))
+            }
+        }
+        _ => Ok(if dxgi { dda(0, None) } else { gdi(vec![], "desktop".into()) }),
+    }
 }
 
 pub fn stop() {
