@@ -19,6 +19,8 @@ pub struct Banner {
     /// интерфейс ("" — старый, мультяшная шапка) и цвет фона окна
     style: &'static str,
     bg: u32,
+    /// шрифт символов-частиц Терминала (создаётся один раз)
+    tfont: HFONT,
 }
 
 const BULBS: [u32; 6] = [0xef5350, 0xffd54f, 0x66bb6a, 0x42a5f5, 0xab47bc, 0xff7043];
@@ -119,7 +121,7 @@ impl Banner {
     pub fn new(key: &'static str, w: i32, h: i32, sc: f64) -> Banner {
         let mut b = Banner { key, w, h, sc, scene: std::ptr::null_mut(), parts: Vec::new(), clouds: Vec::new(), t: 0,
                              rng: 0x2545_F491_4F6C_DD1D ^ (w as u64) << 17 ^ std::process::id() as u64,
-                             style: "", bg: 0x1b1f25 };
+                             style: "", bg: 0x1b1f25, tfont: std::ptr::null_mut() };
         let n = match key { "ny" => 70, "winter" => 90, "spring" => 40, "autumn" => 28, _ => 0 };
         for _ in 0..n {
             let p = [b.rand(0.0, w as f64), b.rand(0.0, h as f64), b.rand(0.3, 1.2), b.rand(1.2, 3.2),
@@ -624,7 +626,8 @@ impl Banner {
         self.glow(g, x, y, r, 0xfff3c4, 0.7);
         self.oval(g, x, y, r, r, 0xfff3c4, 1.4);
         if self.style == "graphite" || self.style == "hud" {
-            let c = mix(self.bg, 0x000000, 0.0);
+            // тень полумесяца — цветом неба на этой высоте, чтобы не было «заплатки»
+            let c = mix(self.bg, self.pal().0, 0.10 * (y / self.h as f64).clamp(0.0, 1.0));
             g.ellipse(x - r * 0.45, y - r * 1.05, x + r * 1.45, y + r * 0.85, c);
         }
     }
@@ -775,7 +778,9 @@ impl Banner {
             SetTextColor(mem, ((tc & 0xff) << 16) | (tc & 0xff00) | ((tc >> 16) & 0xff));
             let txt = crate::util::w(&self.greeting());
             let x0 = if self.style == "hud" { s(26.0) } else { s(18.0) };
-            TextOutW(mem, x0 as i32, (h / 2.0 - s(9.0)) as i32, txt.as_ptr(), (txt.len() - 1) as i32);
+            let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(mem, txt.as_ptr(), (txt.len() - 1) as i32, &mut sz);
+            TextOutW(mem, x0 as i32, ((h - sz.cy as f64) / 2.0) as i32, txt.as_ptr(), (txt.len() - 1) as i32);
             SelectObject(mem, of);
             DeleteObject(hf);
             if self.style == "hud" {
@@ -878,9 +883,11 @@ impl Banner {
         if self.style == "terminal" {
             // частицы — символами
             unsafe {
-                let f = crate::util::w("Consolas");
-                let hf = CreateFontW(-(s(11.0) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
-                let of = SelectObject(dc, hf);
+                if self.tfont.is_null() {
+                    let f = crate::util::w("Consolas");
+                    self.tfont = CreateFontW(-(s(11.0) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, f.as_ptr());
+                }
+                let of = SelectObject(dc, self.tfont);
                 SetBkMode(dc, 1);
                 SetTextColor(dc, ((cp & 0xff) << 16) | (cp & 0xff00) | ((cp >> 16) & 0xff));
                 let ch = match self.key { "ny" | "winter" => "*", "spring" => "✿", "autumn" => "❧", _ => "·" };
@@ -889,7 +896,6 @@ impl Banner {
                     TextOutW(dc, p[0] as i32, p[1] as i32 - s(6.0) as i32, wc.as_ptr(), (wc.len() - 1) as i32);
                 }
                 SelectObject(dc, of);
-                DeleteObject(hf);
             }
             return;
         }
@@ -921,6 +927,9 @@ impl Drop for Banner {
     fn drop(&mut self) {
         if !self.scene.is_null() {
             unsafe { DeleteObject(self.scene) };
+        }
+        if !self.tfont.is_null() {
+            unsafe { DeleteObject(self.tfont) };
         }
     }
 }
