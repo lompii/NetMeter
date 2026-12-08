@@ -695,6 +695,7 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
 pub(crate) fn replay_body(u: &mut ui::Ui) {
     let about = ["Держит в памяти последние секунды экрана со звуком — как ShadowPlay.",
                  "Ctrl+Alt+F8 сохраняет 30 секунд, Ctrl+Alt+F9 — минуту, в MP4.",
+                 "Записывает и обычное видео любой длины: Ctrl+Alt+F10 — старт и стоп.",
                  "Кодирует видеокартой (NVIDIA, AMD, Intel), игре почти не мешает.",
                  "Клип можно залить в LomCloud и сразу получить ссылку."];
     if crate::extras::page(u, &crate::extras::REPLAY, &about, "").is_some() {
@@ -702,6 +703,7 @@ pub(crate) fn replay_body(u: &mut ui::Ui) {
         u.section("Горячие клавиши");
         u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
         u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
+        u.list_row("Ctrl + Alt + F10", "начать / остановить запись видео", ui::FG, false);
     }
 }
 

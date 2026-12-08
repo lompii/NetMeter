@@ -19,6 +19,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const CLASS: &str = "ReplayDeskHost";
 const HK_30: i32 = 1;
 const HK_60: i32 = 2;
+const HK_REC: i32 = 3;
+const VK_F10: u16 = 0x79;
 const VK_F8: u16 = 0x77;
 const VK_F9: u16 = 0x78;
 
@@ -27,6 +29,8 @@ pub const EV_ERROR: usize = 2;
 pub const EV_UPLOADED: usize = 3;
 pub const EV_ERROR_UP: usize = 4;
 pub const EV_REDRAW: usize = 5;
+pub const EV_REC_START: usize = 6;
+pub const EV_VIDEO_SAVED: usize = 7;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 static WIN: AtomicIsize = AtomicIsize::new(0);
@@ -60,7 +64,7 @@ fn main() {
     let host = host_window(CLASS, Box::new(host_proc));
     HOST.store(host as isize, Ordering::Relaxed);
     tray_add(host, "Replay Desk");
-    let hk = hotkey(host, HK_30, VK_F8) & hotkey(host, HK_60, VK_F9);
+    let hk = hotkey(host, HK_30, VK_F8) & hotkey(host, HK_60, VK_F9) & hotkey(host, HK_REC, VK_F10);
     if let Some(ff) = engine::find_ffmpeg() {
         engine::probe(ff);
     }
@@ -78,7 +82,7 @@ fn main() {
         });
     }
     if !hk {
-        notify(host, "Replay Desk", "Ctrl+Alt+F8 / F9 заняты другой программой — сохраняй клипы кнопками в окне.");
+        notify(host, "Replay Desk", "Ctrl+Alt+F8 / F9 / F10 заняты другой программой — пользуйся кнопками в окне.");
     }
     if !autostart {
         open_window(0);
@@ -90,6 +94,10 @@ fn main() {
 
 fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match m {
+        WM_HOTKEY if wp as i32 == HK_REC => {
+            toggle_record();
+            Some(0)
+        }
         WM_HOTKEY => {
             let secs = if wp as i32 == HK_60 { 60 } else { 30 };
             if engine::status().running {
@@ -109,6 +117,7 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                         (0, ""),
                         (2, if run { "Сохранить 30 секунд" } else { "Начать буфер" }),
                         (3, if run { "Сохранить 60 секунд" } else { "" }),
+                        (6, if engine::recording().is_some() { "Остановить запись видео" } else { "Записать видео" }),
                         (4, if run { "Остановить буфер" } else { "" }),
                         (5, "Папка с клипами"),
                         (0, ""),
@@ -126,6 +135,7 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                             });
                         }
                         5 => shell_open(&engine::clips_dir().display().to_string()),
+                        6 => toggle_record(),
                         9 => unsafe {
                             let w = WIN.load(Ordering::Relaxed);
                             if w != 0 {
@@ -155,12 +165,20 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     }
                 }
                 EV_ERROR => notify(h, "Replay Desk", &engine::status().error),
+                EV_REC_START => notify(h, "Запись видео", "Идёт запись. Остановить — Ctrl+Alt+F10."),
+                EV_VIDEO_SAVED => {
+                    if let Some(p) = engine::status().last_clip {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        notify(h, "Видео сохранено", &name);
+                    }
+                }
                 EV_UPLOADED => notify(h, "Клип в облаке", "Ссылка скопирована — вставь её куда нужно (Ctrl+V)."),
                 EV_ERROR_UP => notify(h, "Не удалось загрузить", &cloud::UP.lock().unwrap().error),
                 _ => {}
             }
             let st = engine::status();
-            tray_tip(h, if st.running { "Replay Desk — буфер идёт" } else { "Replay Desk — буфер выключен" });
+            tray_tip(h, if engine::recording().is_some() { "Replay Desk — идёт запись видео" }
+                        else if st.running { "Replay Desk — буфер идёт" } else { "Replay Desk — буфер выключен" });
             redraw();
             Some(0)
         }
@@ -175,6 +193,22 @@ fn start_buffer() {
     }
     std::thread::spawn(|| {
         engine::start();
+        wake(EV_REDRAW);
+    });
+}
+
+/// Ctrl+Alt+F10: начать / остановить запись видео (в фоне — запуск буфера может занять время).
+fn toggle_record() {
+    if engine::find_ffmpeg().is_none() {
+        open_window(2);
+        return;
+    }
+    std::thread::spawn(|| {
+        if engine::recording().is_some() {
+            engine::record_stop();
+        } else {
+            engine::record_start();
+        }
         wake(EV_REDRAW);
     });
 }
@@ -225,11 +259,23 @@ fn open_window(tab: usize) {
         } else {
             ("○  Буфер выключен", ui::DIM, "Нажми «Начать буфер» — и последние секунды экрана всегда можно сохранить.".into())
         };
-        u.text(dot, col);
+        let rec = engine::recording();
+        if let Some(secs) = rec {
+            u.text(&format!("●  Идёт запись видео  {}", mmss(secs)), ui::BAD);
+        } else {
+            u.text(dot, col);
+        }
         u.gap(2.0);
         u.text(&line, ui::DIM);
         u.gap(10.0);
         u.row(|u| {
+            if rec.is_some() {
+                if u.button("■  Остановить запись", true) {
+                    toggle_record();
+                }
+            } else if u.button("●  Записать видео", !st.running) {
+                toggle_record();
+            }
             if st.running {
                 if u.button("Сохранить 30 с", true) {
                     engine::save(30);
@@ -243,10 +289,14 @@ fn open_window(tab: usize) {
                         wake(EV_REDRAW);
                     });
                 }
-            } else if u.button("Начать буфер", true) {
+            } else if u.button("Начать буфер", false) {
                 start_buffer();
             }
         });
+        if engine::EXPORTING.load(Ordering::Relaxed) {
+            u.gap(6.0);
+            u.text("Сохраняю видео…", ui::DIM);
+        }
         if st.saving {
             u.gap(6.0);
             u.text("Сохраняю клип…", ui::DIM);
@@ -281,7 +331,7 @@ fn open_window(tab: usize) {
                     u.gap(8.0);
                 }
                 if clips.is_empty() {
-                    u.text("Клипов пока нет. Сохрани первый: Ctrl+Alt+F8 — 30 секунд, Ctrl+Alt+F9 — минута.", ui::DIM);
+                    u.text("Клипов пока нет. Ctrl+Alt+F8 — 30 секунд, Ctrl+Alt+F9 — минута, Ctrl+Alt+F10 — запись видео.", ui::DIM);
                 }
                 for (p, size, t) in clips {
                     let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -370,6 +420,7 @@ fn open_window(tab: usize) {
                 u.section("Горячие клавиши");
                 u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
                 u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
+                u.list_row("Ctrl + Alt + F10", "начать / остановить запись видео", ui::FG, false);
                 u.gap(10.0);
                 u.section("Папка для клипов");
                 u.text(&engine::clips_dir().display().to_string(), ui::DIM);
@@ -463,7 +514,7 @@ fn open_window(tab: usize) {
             }
         }
         // часто обновляем, пока что-то происходит (индикаторы звука, загрузка)
-        let busy = st.running && tab == 1 || st.saving || cloud::UP.lock().unwrap().busy || engine::DL.lock().unwrap().running;
+        let busy = rec.is_some() || engine::EXPORTING.load(Ordering::Relaxed) || st.running && tab == 1 || st.saving || cloud::UP.lock().unwrap().busy || engine::DL.lock().unwrap().running;
         u.set_tick(if busy { 100 } else { 1000 });
         true
     }));

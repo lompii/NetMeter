@@ -39,6 +39,97 @@ struct Rec {
 
 static REC: Mutex<Option<Rec>> = Mutex::new(None);
 
+/// Обычная запись видео (не повтор): с какого куска буфера началась и когда.
+/// Пока идёт запись и склейка, сторож не удаляет куски с номером ≥ этого.
+static VIDEO: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+static PROTECT: Mutex<Option<u64>> = Mutex::new(None);
+pub static EXPORTING: AtomicBool = AtomicBool::new(false);
+
+/// Идёт ли запись видео и сколько секунд.
+pub fn recording() -> Option<f64> {
+    VIDEO.lock().unwrap().map(|(_, t)| t.elapsed().as_secs_f64())
+}
+
+fn chunk_no(p: &Path) -> u64 {
+    p.file_stem().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("chunk-")).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// Начать запись видео: буфер уже пишет экран кусками — просто перестаём удалять куски с этого места.
+pub fn record_start() {
+    if VIDEO.lock().unwrap().is_some() {
+        return;
+    }
+    if !status().running {
+        start();
+        if !status().running {
+            return;
+        }
+    }
+    let from = chunks().last().map(|p| chunk_no(p)).unwrap_or(0);
+    *PROTECT.lock().unwrap() = Some(from);
+    *VIDEO.lock().unwrap() = Some((from, Instant::now()));
+    crate::wake(crate::EV_REC_START);
+}
+
+/// Остановить запись и склеить её в MP4 (в фоне).
+pub fn record_stop() {
+    let Some((from, _)) = VIDEO.lock().unwrap().take() else { return };
+    EXPORTING.store(true, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        // ждём, пока допишется текущий кусок (новый кусок начинается каждые 2 с)
+        let cur = chunks().last().map(|p| chunk_no(p)).unwrap_or(0);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(2600) && status().running {
+            if chunks().last().map_or(true, |p| chunk_no(p) > cur) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let res = export_video(from, if status().running { cur } else { u64::MAX });
+        *PROTECT.lock().unwrap() = None;
+        EXPORTING.store(false, Ordering::Relaxed);
+        let mut s = STATUS.lock().unwrap();
+        match res {
+            Ok(p) => {
+                s.last_clip = Some(p);
+                drop(s);
+                crate::wake(crate::EV_VIDEO_SAVED);
+            }
+            Err(e) => {
+                s.error = e;
+                drop(s);
+                crate::wake(crate::EV_ERROR);
+            }
+        }
+    });
+}
+
+fn export_video(from: u64, to: u64) -> Result<PathBuf, String> {
+    let ff = find_ffmpeg().ok_or("нет FFmpeg")?;
+    let parts: Vec<PathBuf> = chunks().into_iter().filter(|p| (from..=to).contains(&chunk_no(p))).collect();
+    if parts.is_empty() {
+        return Err("Запись слишком короткая.".into());
+    }
+    let list = base_dir().join("video-concat.txt");
+    let txt: String = parts.iter().map(|p| format!("file '{}'\n", p.display().to_string().replace('\'', "'\\''"))).collect();
+    std::fs::write(&list, txt).map_err(|e| e.to_string())?;
+    let out = clips_dir().join(format!("Video-{}.mp4", stamp()));
+    let part = out.with_extension("partial.mp4");
+    let ok = ffmpeg_cmd(&ff)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list)
+        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&part)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success());
+    let _ = std::fs::remove_file(&list);
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        return Err("Не удалось сохранить видео.".into());
+    }
+    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 pub fn status() -> Status {
     STATUS.lock().unwrap().clone()
 }
@@ -156,6 +247,11 @@ pub fn encoder_label(e: &str) -> &'static str {
 // ------------------------------------------------------------------ запись
 
 pub fn start() {
+    // идёт склейка записи — подождать, иначе удалим её куски
+    let t = Instant::now();
+    while EXPORTING.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
     stop();
     let Some(ff) = find_ffmpeg() else {
         set_err("Нет FFmpeg — скачай его на вкладке «Настройки».");
@@ -246,9 +342,12 @@ pub fn start() {
             std::thread::sleep(Duration::from_secs(2));
             let keep = ((cfg_n("max_len", 60.0).max(30.0) + 10.0) / SEG) as usize + 2;
             let mut ch = chunks();
+            let protect = *PROTECT.lock().unwrap();
             if ch.len() > keep {
                 for p in ch.drain(..ch.len() - keep) {
-                    let _ = std::fs::remove_file(p);
+                    if protect.map_or(true, |f| chunk_no(&p) < f) {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
             let dead = REC.lock().unwrap().as_mut().map_or(false, |r| matches!(r.child.try_wait(), Ok(Some(_))));
@@ -265,6 +364,7 @@ pub fn start() {
 }
 
 pub fn stop() {
+    let was_recording = VIDEO.lock().unwrap().is_some();
     let rec = REC.lock().unwrap().take();
     if let Some(mut r) = rec {
         r.run.store(false, Ordering::Relaxed);
@@ -282,9 +382,15 @@ pub fn stop() {
         let _ = r.child.kill();
         let _ = r.child.wait();
     }
-    let mut s = STATUS.lock().unwrap();
-    s.running = false;
-    s.since = None;
+    {
+        let mut s = STATUS.lock().unwrap();
+        s.running = false;
+        s.since = None;
+    }
+    // буфер остановили во время записи — сохраняем то, что успели записать
+    if was_recording {
+        record_stop();
+    }
 }
 
 /// Готовые куски буфера по порядку (последний ещё пишется — его не берём).
