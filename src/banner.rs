@@ -544,6 +544,81 @@ impl Banner {
         self.shape_t(g, &[(wx - ws / 2.0, wy - ws / 2.0), (wx + ws / 2.0, wy - ws / 2.0), (wx + ws / 2.0, wy + ws / 2.0), (wx - ws / 2.0, wy + ws / 2.0)], 0xffcc66, 1.4);
     }
 
+    /// Снеговик: три кома, глазки, нос-морковка, шарф и ведро.
+    fn snowman(&self, g: &G, x: f64, base: f64, hh: f64) {
+        let r = [hh * 0.22, hh * 0.16, hh * 0.12];
+        let mut y = base;
+        let mut cy = [0.0; 3];
+        for k in 0..3 {
+            cy[k] = y - r[k];
+            self.oval(g, x, cy[k], r[k], r[k] * 0.95, 0xffffff, 1.2 - 0.1 * k as f64);
+            y -= r[k] * 1.75;
+        }
+        let s = |v: f64| v * self.sc;
+        self.dot(g, x - r[2] * 0.35, cy[2] - r[2] * 0.15, s(0.8), 0x222222, 1.0);
+        self.dot(g, x + r[2] * 0.35, cy[2] - r[2] * 0.15, s(0.8), 0x222222, 1.0);
+        self.shape_t(g, &[(x, cy[2]), (x + r[2] * 0.9, cy[2] + r[2] * 0.15), (x, cy[2] + r[2] * 0.25)], 0xff7043, 1.3);
+        self.shape_t(g, &[(x - r[1] * 0.9, cy[1] - r[1] * 0.75), (x + r[1] * 0.9, cy[1] - r[1] * 0.75), (x + r[1] * 0.8, cy[1] - r[1] * 0.45), (x - r[1] * 0.8, cy[1] - r[1] * 0.45)], 0xe53935, 1.2);
+        self.shape_t(g, &[(x - r[2] * 0.6, cy[2] - r[2] * 0.75), (x + r[2] * 0.6, cy[2] - r[2] * 0.75), (x + r[2] * 0.45, cy[2] - r[2] * 1.5), (x - r[2] * 0.45, cy[2] - r[2] * 1.5)], 0x546e7a, 1.1);
+        let arm = alpha(mix(self.bg, 0x6d4c41, 0.8), 1.0);
+        g.lines(&[(x - r[1] * 0.9, cy[1]), (x - r[1] * 1.9, cy[1] - r[1] * 0.8)], arm, s(1.2));
+        g.lines(&[(x + r[1] * 0.9, cy[1]), (x + r[1] * 1.9, cy[1] - r[1] * 0.6)], arm, s(1.2));
+    }
+
+    /// Подарки: коробки с лентами.
+    fn gifts(&self, g: &G, x: f64, base: f64, sz: f64, cols: [u32; 3]) {
+        for (k, (dx, w, h)) in [(-1.1, 1.0, 0.8), (0.0, 1.2, 1.0), (1.15, 0.8, 0.65)].into_iter().enumerate() {
+            let (l, r, t) = (x + dx * sz - w * sz / 2.0, x + dx * sz + w * sz / 2.0, base - h * sz);
+            self.shape_t(g, &[(l, base), (r, base), (r, t), (l, t)], cols[k], 1.1);
+            let m = (l + r) / 2.0;
+            let rib = if self.style == "graphite" || self.style == "hud" { mix(self.bg, 0xffd54f, 0.8) } else { alpha(0xffd54f, 0.9) };
+            g.lines(&[(m, base), (m, t)], rib, 1.2 * self.sc);
+            g.lines(&[(l, (base + t) / 2.0), (r, (base + t) / 2.0)], rib, 1.2 * self.sc);
+            self.oval(g, m - sz * 0.12, t - sz * 0.08, sz * 0.12, sz * 0.08, 0xffd54f, 1.1);
+            self.oval(g, m + sz * 0.12, t - sz * 0.08, sz * 0.12, sz * 0.08, 0xffd54f, 1.1);
+        }
+    }
+
+    /// Радуга: дуги семи цветов.
+    fn rainbow(&self, g: &G, x: f64, base: f64, r: f64) {
+        let cols = [0xe53935, 0xfb8c00, 0xfdd835, 0x43a047, 0x1e88e5, 0x3949ab, 0x8e24aa];
+        let a = if self.style == "neon" || self.style == "terminal" { 0.85 } else { 0.5 };
+        for (k, c) in cols.iter().enumerate() {
+            let rr = r - k as f64 * 2.2 * self.sc;
+            let pts: Vec<(f64, f64)> = (0..=24).map(|i| {
+                let t = PI + PI * i as f64 / 24.0;
+                (x + rr * t.cos(), base + rr * t.sin())
+            }).collect();
+            g.lines(&pts, alpha(*c, a), 2.2 * self.sc);
+        }
+    }
+
+    /// Подсолнух: высокий стебель, листья, жёлтые лепестки и тёмная серединка.
+    fn sunflower(&self, g: &G, x: f64, base: f64, hh: f64) {
+        g.lines(&[(x, base), (x, base - hh * 0.8)], alpha(mix(self.bg, 0x558b2f, 0.8), 1.0), (hh * 0.05).max(1.2));
+        self.shape_t(g, &[(x, base - hh * 0.35), (x - hh * 0.25, base - hh * 0.5), (x - hh * 0.05, base - hh * 0.45)], 0x558b2f, 0.9);
+        self.shape_t(g, &[(x, base - hh * 0.5), (x + hh * 0.25, base - hh * 0.62), (x + hh * 0.05, base - hh * 0.6)], 0x558b2f, 0.9);
+        let (cx, cy) = (x, base - hh * 0.85);
+        for k in 0..12 {
+            let a = PI * k as f64 / 6.0;
+            self.oval(g, cx + hh * 0.13 * a.cos(), cy + hh * 0.13 * a.sin(), hh * 0.07, hh * 0.07, 0xfdd835, 1.0);
+        }
+        self.oval(g, cx, cy, hh * 0.09, hh * 0.09, 0x5d4037, 1.2);
+    }
+
+    /// Грибы: ножка и шляпка в белых точках.
+    fn mushroom(&self, g: &G, x: f64, base: f64, hh: f64) {
+        self.shape_t(g, &[(x - hh * 0.12, base), (x + hh * 0.12, base), (x + hh * 0.09, base - hh * 0.5), (x - hh * 0.09, base - hh * 0.5)], 0xf5f0e1, 1.0);
+        let cap: Vec<(f64, f64)> = (0..=16).map(|i| {
+            let t = PI + PI * i as f64 / 16.0;
+            (x + hh * 0.42 * t.cos(), base - hh * 0.5 + hh * 0.42 * t.sin())
+        }).collect();
+        self.shape_t(g, &cap, 0xd32f2f, 1.15);
+        for (dx, dy) in [(-0.2, -0.65), (0.15, -0.75), (0.02, -0.58)] {
+            self.dot(g, x + dx * hh, base + dy * hh, (hh * 0.05).max(0.8), 0xffffff, 0.9);
+        }
+    }
+
     /// Луна: диск, тень-полумесяц, свечение.
     fn moon(&self, g: &G, x: f64, y: f64, r: f64) {
         self.glow(g, x, y, r, 0xfff3c4, 0.7);
@@ -600,7 +675,7 @@ impl Banner {
             let _ = moonc;
             match self.key {
                 "ny" => {
-                    self.moon(&g, w - s(210.0), h * 0.36, s(8.0));
+                    self.moon(&g, w - s(230.0), h * 0.36, s(8.0));
                     // сугробы
                     self.oval(&g, w - s(90.0), base + s(6.0), s(110.0), s(12.0), 0xeaf2ff, 0.55);
                     self.spruce(&g, w - s(132.0), base, s(34.0), c1, 0.6, Some((c2, c3, 0x42a5f5)));
@@ -615,18 +690,23 @@ impl Banner {
                         (sx + rr * a.cos(), sy + rr * a.sin())
                     }).collect();
                     self.shape_t(&g, &star, c3, 1.5);
+                    // подарки под ёлкой и снеговик
+                    self.gifts(&g, w - s(46.0), base, s(6.0), [c2, 0x42a5f5, 0xab47bc]);
+                    self.snowman(&g, w - s(172.0), base, s(30.0));
                 }
                 "winter" => {
-                    self.moon(&g, w - s(220.0), h * 0.34, s(8.0));
+                    self.moon(&g, w - s(250.0), h * 0.34, s(8.0));
                     self.oval(&g, w - s(120.0), base + s(8.0), s(140.0), s(14.0), 0xeaf2ff, 0.6);
                     self.house(&g, w - s(170.0), base, s(30.0), true);
                     self.spruce(&g, w - s(40.0), base, s(44.0), c1, 1.0, None);
                     self.spruce(&g, w - s(84.0), base, s(32.0), c1, 1.0, None);
                     self.spruce(&g, w - s(118.0), base, s(24.0), c1, 1.0, None);
+                    self.snowman(&g, w - s(212.0), base, s(26.0));
                 }
                 "spring" => {
                     // холм с травой
                     self.oval(&g, w - s(100.0), base + s(10.0), s(150.0), s(16.0), 0x6aa84f, 0.7);
+                    self.rainbow(&g, w - s(300.0), base + s(4.0), s(40.0));
                     self.deciduous(&g, w - s(190.0), base, s(40.0), &[0xf8bbd0, 0xf48fb1, 0xfce4ec, 0xffffff]);
                     for (k, x0) in [w - s(30.0), w - s(56.0), w - s(84.0), w - s(112.0), w - s(140.0)].into_iter().enumerate() {
                         if k % 2 == 0 {
@@ -655,6 +735,9 @@ impl Banner {
                     // холмы
                     self.oval(&g, w - s(190.0), base + s(12.0), s(90.0), s(18.0), 0x43a047, 0.6);
                     self.oval(&g, w - s(60.0), base + s(14.0), s(110.0), s(20.0), 0x66bb6a, 0.7);
+                    self.sunflower(&g, w - s(200.0), base, s(40.0));
+                    self.sunflower(&g, w - s(222.0), base, s(30.0));
+                    self.sunflower(&g, w - s(130.0), base, s(26.0));
                 }
                 _ => {
                     self.oval(&g, w - s(110.0), base + s(8.0), s(150.0), s(13.0), 0x8d5524, 0.6);
@@ -662,6 +745,9 @@ impl Banner {
                     self.deciduous(&g, w - s(120.0), base, s(36.0), &[0xffb300, 0xf57c00, 0xc62828]);
                     self.pumpkin(&g, w - s(165.0), base, s(7.0));
                     self.pumpkin(&g, w - s(182.0), base, s(5.0));
+                    self.mushroom(&g, w - s(84.0), base, s(12.0));
+                    self.mushroom(&g, w - s(74.0), base, s(8.0));
+                    self.mushroom(&g, w - s(205.0), base, s(10.0));
                     // опавшие листья у корней
                     for k in 0..14 {
                         let x = w - s(150.0) + s(9.0) * k as f64;
@@ -734,6 +820,35 @@ impl Banner {
                 let tw = 0.35 + 0.55 * ((t * 0.07 + k as f64 * 1.7).sin() * 0.5 + 0.5);
                 self.dot(&g, x, y, s(0.9), 0xffffff, tw);
             }
+        }
+        // падающая звезда — раз в несколько секунд
+        if self.key == "ny" || self.key == "winter" {
+            let cyc = (self.t % 260) as f64;
+            if cyc < 26.0 {
+                let k = cyc / 26.0;
+                let (x0, y0) = (w * 0.62 - s(90.0) * k, s(6.0) + s(22.0) * k);
+                let tail = s(20.0);
+                g.lines(&[(x0, y0), (x0 + tail, y0 - tail * 0.25)], alpha(0xffffff, 0.25 * (1.0 - k)), 2.0 * self.sc);
+                g.lines(&[(x0, y0), (x0 + tail * 0.5, y0 - tail * 0.12)], alpha(0xffffff, 0.8 * (1.0 - k)), 1.2 * self.sc);
+            }
+        }
+        // дым из трубы
+        if self.key == "winter" && self.style != "terminal" {
+            let (cx, cy) = (w - s(170.0) + s(28.0) * 0.28, self.h as f64 - s(4.0) - s(30.0) * 0.6 - s(30.0) * 0.42);
+            for k in 0..5 {
+                let ph = ((t * 0.02 + k as f64 * 0.2) % 1.0 + 1.0) % 1.0;
+                let r = s(2.0) + s(4.0) * ph;
+                self.oval(&g, cx + s(6.0) * ph + s(2.0) * (t * 0.05 + k as f64).sin(), cy - s(22.0) * ph, r, r * 0.8, 0xcfd8dc, 0.6 * (1.0 - ph));
+            }
+        }
+        // пчела над подсолнухами
+        if self.key == "summer" {
+            let x = w - s(210.0) + s(30.0) * (t * 0.02).sin();
+            let y = self.h as f64 * 0.45 + s(6.0) * (t * 0.05).cos();
+            self.oval(&g, x, y, s(3.0), s(2.0), 0xfdd835, 1.4);
+            g.lines(&[(x - s(1.0), y - s(2.0)), (x - s(1.0), y + s(2.0))], alpha(0x222222, 0.9), 1.0 * self.sc);
+            let f = (t * 0.6).sin().abs();
+            self.oval(&g, x - s(1.0), y - s(3.0) * f - s(1.0), s(1.8), s(1.2), 0xffffff, 0.8);
         }
         // птицы летят
         if self.key == "summer" {
