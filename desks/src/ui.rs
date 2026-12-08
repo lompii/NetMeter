@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::util::w;
@@ -322,10 +322,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             invalidate(hwnd);
             0
         }
-        WM_KEYDOWN if wp == VK_ESCAPE as usize => {
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            0
-        }
+        // Esc окно не закрывает: в Desk-программах Esc — «отмена» при выборе горячей клавиши
         WM_DESTROY => {
             KillTimer(hwnd, 1);
             if QUIT_ON_CLOSE.with(|q| q.get()) == hwnd as isize {
