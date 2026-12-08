@@ -21,6 +21,7 @@ mod transfer;
 mod style;
 mod mainwin;
 mod zapret;
+mod extras;
 mod hw;
 mod lan;
 mod settings;

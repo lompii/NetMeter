@@ -1,0 +1,495 @@
+//! Replay Desk — «как ShadowPlay»: держит в буфере последние секунды экрана со звуком,
+//! по Ctrl+Alt+F8 / F9 сохраняет 30 / 60 секунд в MP4, может сразу залить клип в LomCloud
+//! и скопировать ссылку. Живёт в трее.
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod cloud;
+mod engine;
+
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+use desk::common::*;
+use desk::ui;
+use desk::util::{fmt_size, shell_open};
+use serde_json::json;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const CLASS: &str = "ReplayDeskHost";
+const HK_30: i32 = 1;
+const HK_60: i32 = 2;
+const VK_F8: u16 = 0x77;
+const VK_F9: u16 = 0x78;
+
+pub const EV_SAVED: usize = 1;
+pub const EV_ERROR: usize = 2;
+pub const EV_UPLOADED: usize = 3;
+pub const EV_ERROR_UP: usize = 4;
+pub const EV_REDRAW: usize = 5;
+
+static HOST: AtomicIsize = AtomicIsize::new(0);
+static WIN: AtomicIsize = AtomicIsize::new(0);
+
+/// Сообщить главному потоку о событии из фонового (сохранён клип, ошибка…).
+pub fn wake(ev: usize) {
+    let h = HOST.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe { PostMessageW(h as HWND, WM_WAKE, ev, 0) };
+    }
+}
+
+fn redraw() {
+    let w = WIN.load(Ordering::Relaxed);
+    if w != 0 {
+        ui::invalidate(w as HWND);
+    }
+}
+
+fn main() {
+    desk::util::set_app("ReplayDesk");
+    if !single_instance(CLASS) {
+        return;
+    }
+    desk::init_look();
+    // COM: окно выбора папки, OCR Windows (WinRT)
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+    }
+    let autostart = std::env::args().any(|a| a == "--autostart");
+    let host = host_window(CLASS, Box::new(host_proc));
+    HOST.store(host as isize, Ordering::Relaxed);
+    tray_add(host, "Replay Desk");
+    let hk = hotkey(host, HK_30, VK_F8) & hotkey(host, HK_60, VK_F9);
+    if let Some(ff) = engine::find_ffmpeg() {
+        engine::probe(ff);
+    }
+    // буфер сразу при запуске — когда кодировщик найден
+    if cfg_b("auto_start_buffer", true) && engine::find_ffmpeg().is_some() {
+        std::thread::spawn(|| {
+            for _ in 0..50 {
+                if !engine::status().probing {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            engine::start();
+            wake(EV_REDRAW);
+        });
+    }
+    if !hk {
+        notify(host, "Replay Desk", "Ctrl+Alt+F8 / F9 заняты другой программой — сохраняй клипы кнопками в окне.");
+    }
+    if !autostart {
+        open_window(0);
+    }
+    run_loop();
+    engine::stop();
+    tray_remove(host);
+}
+
+fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    match m {
+        WM_HOTKEY => {
+            let secs = if wp as i32 == HK_60 { 60 } else { 30 };
+            if engine::status().running {
+                engine::save(secs);
+            } else {
+                notify(h, "Replay Desk", "Буфер выключен — включи его в окне программы.");
+            }
+            Some(0)
+        }
+        WM_TRAY => {
+            match lp as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window(0),
+                WM_RBUTTONUP => {
+                    let run = engine::status().running;
+                    let id = tray_menu(h, &[
+                        (1, "Открыть Replay Desk"),
+                        (0, ""),
+                        (2, if run { "Сохранить 30 секунд" } else { "Начать буфер" }),
+                        (3, if run { "Сохранить 60 секунд" } else { "" }),
+                        (4, if run { "Остановить буфер" } else { "" }),
+                        (5, "Папка с клипами"),
+                        (0, ""),
+                        (9, "Выход"),
+                    ].into_iter().filter(|(id, t)| *id == 0 || !t.is_empty()).collect::<Vec<_>>());
+                    match id {
+                        1 => open_window(0),
+                        2 if run => engine::save(30),
+                        2 => start_buffer(),
+                        3 => engine::save(60),
+                        4 => {
+                            std::thread::spawn(|| {
+                                engine::stop();
+                                wake(EV_REDRAW);
+                            });
+                        }
+                        5 => shell_open(&engine::clips_dir().display().to_string()),
+                        9 => unsafe {
+                            let w = WIN.load(Ordering::Relaxed);
+                            if w != 0 {
+                                DestroyWindow(w as HWND);
+                            }
+                            PostQuitMessage(0);
+                        },
+                        _ => {}
+                    }
+                    redraw();
+                }
+                _ => {}
+            }
+            Some(0)
+        }
+        WM_WAKE => {
+            match wp {
+                EV_SAVED => {
+                    if let Some(p) = engine::status().last_clip {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if cfg_b("auto_upload", false) && cloud::logged_in() {
+                            cloud::upload(p);
+                            notify(h, "Клип сохранён", &format!("{name}\nЗагружаю в облако…"));
+                        } else {
+                            notify(h, "Клип сохранён", &name);
+                        }
+                    }
+                }
+                EV_ERROR => notify(h, "Replay Desk", &engine::status().error),
+                EV_UPLOADED => notify(h, "Клип в облаке", "Ссылка скопирована — вставь её куда нужно (Ctrl+V)."),
+                EV_ERROR_UP => notify(h, "Не удалось загрузить", &cloud::UP.lock().unwrap().error),
+                _ => {}
+            }
+            let st = engine::status();
+            tray_tip(h, if st.running { "Replay Desk — буфер идёт" } else { "Replay Desk — буфер выключен" });
+            redraw();
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+fn start_buffer() {
+    if engine::find_ffmpeg().is_none() {
+        open_window(2);
+        return;
+    }
+    std::thread::spawn(|| {
+        engine::start();
+        wake(EV_REDRAW);
+    });
+}
+
+fn mmss(s: f64) -> String {
+    let s = s.max(0.0) as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn ago(t: std::time::SystemTime) -> String {
+    let s = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    match s {
+        0..=59 => "только что".into(),
+        60..=3599 => format!("{} мин назад", s / 60),
+        3600..=86399 => format!("{} ч назад", s / 3600),
+        _ => format!("{} дн назад", s / 86400),
+    }
+}
+
+static TAB: AtomicIsize = AtomicIsize::new(0);
+
+fn open_window(tab: usize) {
+    TAB.store(tab as isize, Ordering::Relaxed);
+    let w = WIN.load(Ordering::Relaxed);
+    if w != 0 && unsafe { IsWindow(w as HWND) } != 0 {
+        unsafe {
+            ShowWindow(w as HWND, SW_RESTORE);
+            SetForegroundWindow(w as HWND);
+        }
+        ui::invalidate(w as HWND);
+        return;
+    }
+    let mut tab = tab;
+    let mut nick = cfg_s("cloud_nick");
+    let mut url = cfg_s("cloud_url");
+    let mut cloud_msg = String::new();
+    let hwnd = ui::open_ex("Replay Desk", 560.0, 500, false, Box::new(move |u| {
+        let want = TAB.swap(-1, Ordering::Relaxed);
+        if want >= 0 {
+            tab = want as usize;
+        }
+        let st = engine::status();
+        // ---------- шапка: состояние
+        let (dot, col, line) = if st.running {
+            ("●  Буфер записывается", ui::GOOD,
+             format!("накоплено {} · кодирует {}", mmss(engine::buffered().min(cfg_n("max_len", 60.0).max(60.0) + 10.0)),
+                     engine::encoder_label(&st.encoder)))
+        } else {
+            ("○  Буфер выключен", ui::DIM, "Нажми «Начать буфер» — и последние секунды экрана всегда можно сохранить.".into())
+        };
+        u.text(dot, col);
+        u.gap(2.0);
+        u.text(&line, ui::DIM);
+        u.gap(10.0);
+        u.row(|u| {
+            if st.running {
+                if u.button("Сохранить 30 с", true) {
+                    engine::save(30);
+                }
+                if u.button("Сохранить 60 с", true) {
+                    engine::save(60);
+                }
+                if u.button("Остановить", false) {
+                    std::thread::spawn(|| {
+                        engine::stop();
+                        wake(EV_REDRAW);
+                    });
+                }
+            } else if u.button("Начать буфер", true) {
+                start_buffer();
+            }
+        });
+        if st.saving {
+            u.gap(6.0);
+            u.text("Сохраняю клип…", ui::DIM);
+        }
+        if !st.error.is_empty() {
+            u.gap(6.0);
+            u.text(&st.error, ui::BAD);
+        }
+        u.gap(12.0);
+        if let Some(t) = u.tabs(&["Клипы", "Запись", "Настройки", "Облако"], tab) {
+            tab = t;
+        }
+        match tab {
+            // ---------- клипы
+            0 => {
+                let clips = engine::recent(8);
+                let up = cloud::UP.lock().unwrap().clone();
+                if up.busy {
+                    u.text(&format!("Загружаю в облако: {}", up.file), ui::FG);
+                    u.gap(4.0);
+                    u.progress(up.progress);
+                    u.gap(8.0);
+                } else if !up.link.is_empty() {
+                    u.text("Ссылка на последний загруженный клип скопирована:", ui::GOOD);
+                    u.gap(2.0);
+                    if u.link(&up.link) {
+                        desk::util::copy_text(&up.link);
+                    }
+                    u.gap(8.0);
+                } else if !up.error.is_empty() {
+                    u.text(&format!("Не удалось загрузить: {}", up.error), ui::BAD);
+                    u.gap(8.0);
+                }
+                if clips.is_empty() {
+                    u.text("Клипов пока нет. Сохрани первый: Ctrl+Alt+F8 — 30 секунд, Ctrl+Alt+F9 — минута.", ui::DIM);
+                }
+                for (p, size, t) in clips {
+                    let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if u.list_row(&name, &format!("{} · {}", fmt_size(size as f64), ago(t)), ui::FG, false) {
+                        shell_open(&p.display().to_string());
+                    }
+                    u.row(|u| {
+                        if u.button("Открыть", false) {
+                            shell_open(&p.display().to_string());
+                        }
+                        if u.button("В облако + ссылка", false) {
+                            if cloud::logged_in() {
+                                cloud::upload(p.clone());
+                            } else {
+                                TAB.store(3, Ordering::Relaxed);
+                            }
+                        }
+                        if u.button("Удалить", false)
+                            && ui::msg(u.hwnd, &format!("Удалить {name}?"), MB_YESNO | MB_ICONQUESTION) == IDYES
+                        {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    });
+                    u.gap(6.0);
+                }
+                u.gap(4.0);
+                if u.button("Открыть папку с клипами", false) {
+                    shell_open(&engine::clips_dir().display().to_string());
+                }
+            }
+            // ---------- запись
+            1 => {
+                u.section("Звук");
+                let mut v = cfg_b("sys_audio", true);
+                if u.check("Звук компьютера (игра, Discord, музыка)", &mut v) {
+                    cfg_set("sys_audio", json!(v));
+                }
+                if st.running && v {
+                    u.progress(audio::LEVEL_SYS.load(Ordering::Relaxed) as f64 / 1000.0);
+                }
+                u.gap(4.0);
+                let mut v = cfg_b("mic", false);
+                if u.check("Микрофон", &mut v) {
+                    cfg_set("mic", json!(v));
+                }
+                if st.running && v {
+                    u.progress(audio::LEVEL_MIC.load(Ordering::Relaxed) as f64 / 1000.0);
+                }
+                u.gap(2.0);
+                u.text("Наушники и другие устройства подхватываются сами — перезапускать буфер не нужно.", ui::DIM);
+                u.gap(12.0);
+                u.section("Видео");
+                u.text("Размер", ui::FG);
+                if let Some(i) = u.choice(&["720p", "1080p", "Как на экране"], Some(cfg_n("res", 1.0) as usize)) {
+                    cfg_set("res", json!(i));
+                }
+                u.gap(6.0);
+                u.text("Кадров в секунду", ui::FG);
+                if let Some(i) = u.choice(&["30", "60"], Some(if cfg_n("fps", 30.0) >= 60.0 { 1 } else { 0 })) {
+                    cfg_set("fps", json!(if i == 1 { 60 } else { 30 }));
+                }
+                u.gap(6.0);
+                u.text("Качество", ui::FG);
+                if let Some(i) = u.choice(&["Меньше места", "Обычное", "Лучше"], Some(cfg_n("quality", 1.0) as usize)) {
+                    cfg_set("quality", json!(i));
+                }
+                u.gap(6.0);
+                u.text("Захват экрана", ui::FG);
+                if let Some(i) = u.choice(&["Обычный", "Быстрый (DXGI, для игр)"], Some(cfg_n("capture", 0.0) as usize)) {
+                    cfg_set("capture", json!(i));
+                }
+                u.gap(4.0);
+                u.text("Игры лучше запускать в окне без рамки — полноэкранный режим может не записаться.", ui::DIM);
+                if st.running {
+                    u.gap(8.0);
+                    u.row(|u| {
+                        u.text("Изменения применятся после перезапуска буфера.", ui::DIM);
+                    });
+                    if u.button("Перезапустить буфер", false) {
+                        start_buffer();
+                    }
+                }
+            }
+            // ---------- настройки
+            2 => {
+                u.section("Горячие клавиши");
+                u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
+                u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
+                u.gap(10.0);
+                u.section("Папка для клипов");
+                u.text(&engine::clips_dir().display().to_string(), ui::DIM);
+                u.gap(4.0);
+                u.row(|u| {
+                    if u.button("Изменить…", false) {
+                        if let Some(p) = pick_folder(u.hwnd) {
+                            cfg_set("folder", json!(p));
+                        }
+                    }
+                    if u.button("Открыть", false) {
+                        shell_open(&engine::clips_dir().display().to_string());
+                    }
+                });
+                u.gap(10.0);
+                u.section("Запуск");
+                let mut v = desk::util::autostart_get();
+                if u.check("Запускать вместе с Windows (в трее)", &mut v) {
+                    desk::util::autostart_set(v);
+                }
+                let mut v = cfg_b("auto_start_buffer", true);
+                if u.check("Сразу включать буфер", &mut v) {
+                    cfg_set("auto_start_buffer", json!(v));
+                }
+                u.gap(10.0);
+                u.section("FFmpeg");
+                let dl = engine::DL.lock().unwrap().clone();
+                match engine::find_ffmpeg() {
+                    Some(p) if !dl.running => {
+                        u.text(&format!("Найден: {}", p.display()), ui::DIM);
+                    }
+                    _ => {
+                        if dl.running {
+                            u.text(&format!("{} {:.0}%", dl.stage, dl.progress * 100.0), ui::DIM);
+                            u.gap(4.0);
+                            u.progress(dl.progress);
+                        } else {
+                            u.text("Для записи нужен FFmpeg (~100 МБ, бесплатный).", ui::FG);
+                            if !dl.error.is_empty() {
+                                u.text(&format!("Не получилось: {}", dl.error), ui::BAD);
+                            }
+                            u.gap(4.0);
+                            if u.button("Скачать FFmpeg", true) {
+                                engine::download_ffmpeg();
+                            }
+                        }
+                    }
+                }
+            }
+            // ---------- облако
+            _ => {
+                u.section("LomCloud");
+                if cloud::logged_in() {
+                    u.text(&format!("Вошёл как {} · {}", cfg_s("cloud_nick"), cloud::base()), ui::GOOD);
+                    u.gap(6.0);
+                    let mut v = cfg_b("auto_upload", false);
+                    if u.check("Сразу загружать каждый сохранённый клип и копировать ссылку", &mut v) {
+                        cfg_set("auto_upload", json!(v));
+                    }
+                    u.gap(4.0);
+                    u.text("Клипы попадают в папку «Клипы» в облаке и видны всем, у кого есть ссылка.", ui::DIM);
+                    u.gap(8.0);
+                    if u.button("Выйти", false) {
+                        cloud::logout();
+                    }
+                } else {
+                    u.text("Войди своим профилем LomCloud — тогда клип можно залить одной кнопкой и сразу получить ссылку.", ui::DIM);
+                    u.gap(8.0);
+                    u.text("Адрес облака", ui::FG);
+                    url = u.edit(101, &url, 0.0);
+                    u.gap(4.0);
+                    u.text("Ник", ui::FG);
+                    nick = u.edit(102, &nick, 0.0);
+                    u.gap(4.0);
+                    u.text("Пароль", ui::FG);
+                    let pw = u.edit_pw(103, "", 0.0);
+                    u.gap(8.0);
+                    if !cloud_msg.is_empty() {
+                        u.text(&cloud_msg, ui::BAD);
+                        u.gap(4.0);
+                    }
+                    if u.button("Войти", true) {
+                        match cloud::login(&url, &nick, &pw) {
+                            Ok(()) => cloud_msg.clear(),
+                            Err(e) => cloud_msg = e,
+                        }
+                    }
+                    u.gap(4.0);
+                    u.text("Пароль не сохраняется — программа помнит только вход.", ui::DIM);
+                }
+            }
+        }
+        // часто обновляем, пока что-то происходит (индикаторы звука, загрузка)
+        let busy = st.running && tab == 1 || st.saving || cloud::UP.lock().unwrap().busy || engine::DL.lock().unwrap().running;
+        u.set_tick(if busy { 100 } else { 1000 });
+        true
+    }));
+    WIN.store(hwnd as isize, Ordering::Relaxed);
+}
+
+/// Выбор папки (стандартное окно Windows).
+fn pick_folder(owner: HWND) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::*;
+    unsafe {
+        let mut name = [0u16; 260];
+        let title = desk::util::w("Папка для клипов");
+        let bi = BROWSEINFOW {
+            hwndOwner: owner,
+            pszDisplayName: name.as_mut_ptr(),
+            lpszTitle: title.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+            ..std::mem::zeroed()
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut path = [0u16; 1024];
+        let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr()) != 0;
+        windows_sys::Win32::System::Com::CoTaskMemFree(pidl as _);
+        ok.then(|| desk::util::from_w(&path))
+    }
+}

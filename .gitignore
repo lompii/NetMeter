@@ -3,3 +3,6 @@ dist/
 payload/NetMeter.exe
 payload/PresentMon.exe
 res/_gen_*
+desks/target/
+desks/dist/
+desks/res/_gen_*

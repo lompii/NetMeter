@@ -519,6 +519,10 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                     // в новых интерфейсах у Zapret своя страница в меню слева
                     u.gap(12.0);
                     zapret_body(u, s);
+                    u.gap(12.0);
+                    replay_body(u);
+                    u.gap(12.0);
+                    translate_body(u);
                 }
             }
             // ---------------- Система ----------------
@@ -615,88 +619,29 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
 /// Zapret: если Zapret Desk есть — состояние и что показывать на виджете; если нет — описание
 /// и «Скачать в один клик». Общая для страницы главного окна и вкладки «Инструменты».
 pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
-    let found = crate::zapret::find_desk(&s.zapret_path);
-    let dl = crate::zapret::dl();
-    if found.is_none() || (dl.running && !dl.update) {
-        u.section("Zapret Desk — Discord и YouTube без блокировок");
-        for t in ["Программа для обхода блокировок и замедления Discord и YouTube (для России).",
-                  "Внутри — проверенные сборки zapret: Flowseal zapret-discord-youtube и bol-van zapret.",
-                  "Сама обновляется с GitHub, включается одной кнопкой и сидит в трее.",
-                  "NetMeter показывает на виджете, работает ли обход."] {
-            u.text(&format!("•  {}", crate::i18n::tr(t)), ui::FG);
-            u.gap(2.0);
-        }
-        u.gap(10.0);
-        if dl.running {
-            u.text(&format!("{} {:.0}%", crate::i18n::tr("Скачиваю…"), dl.progress * 100.0), ui::DIM);
-            u.gap(4.0);
-            u.progress(dl.progress);
-            return;
-        }
-        if !dl.error.is_empty() {
-            u.text(&format!("{} {}", crate::i18n::tr("Не удалось скачать:"), dl.error), ui::BAD);
-            u.gap(6.0);
-        }
-        u.row(|u| {
-            if u.button("Скачать в один клик", true) {
-                crate::zapret::download();
-            }
-            if u.button("Уже есть — указать, где лежит…", false) {
-                if let Some(p) = crate::zapret::pick(u.hwnd) {
-                    set("zapret_desk", json!(p.display().to_string()));
-                }
-            }
-        });
-        u.gap(4.0);
-        u.text("Файл появится на рабочем столе. Для работы обхода Windows спросит права администратора.", ui::DIM);
-        return;
-    }
-    let path = found.unwrap();
-    if let Some(p) = &dl.done {
-        if s.zapret_path != p.display().to_string() {
-            set("zapret_desk", json!(p.display().to_string()));
-        }
-        if dl.update {
-            u.text(if s.zapret.1 { "Zapret Desk обновлён — перезапусти его, чтобы включилась новая версия." } else { "Zapret Desk обновлён." }, ui::GOOD);
-        } else {
-            u.text("Готово — Zapret Desk на рабочем столе.", ui::GOOD);
-        }
+    use crate::extras::ZAPRET;
+    let about = ["Программа для обхода блокировок и замедления Discord и YouTube (для России).",
+                 "Внутри — проверенные сборки zapret: Flowseal zapret-discord-youtube и bol-van zapret.",
+                 "Сама обновляется с GitHub, включается одной кнопкой и сидит в трее.",
+                 "NetMeter показывает на виджете, работает ли обход."];
+    let Some(path) = crate::extras::page(u, &ZAPRET, &about, &s.zapret_path) else {
         u.gap(6.0);
-    }
-    // после обновления запущенного Zapret Desk остаётся старый файл .old — убираем, когда он закрыт
-    if !s.zapret.1 {
-        let old = path.with_extension("old.exe");
-        if old.exists() {
-            let _ = std::fs::remove_file(old);
-        }
-    }
-    // версия: установленная и на GitHub
-    crate::zapret::check_latest(3600);
-    let have = crate::zapret::file_version(&path);
-    let latest = crate::zapret::latest().ver;
-    if dl.running && dl.update {
-        u.text(&format!("{} {:.0}%", crate::i18n::tr("Обновляю Zapret Desk…"), dl.progress * 100.0), ui::DIM);
-        u.gap(4.0);
-        u.progress(dl.progress);
-        u.gap(8.0);
-    } else if let (Some(h), Some(l)) = (have, latest) {
-        if l > h {
-            u.text(&format!("{} {} → {}", crate::i18n::tr("Есть новая версия Zapret Desk:"), crate::zapret::ver_str(h), crate::zapret::ver_str(l)), ui::FG);
-            u.gap(4.0);
-            if !dl.error.is_empty() {
-                u.text(&format!("{} {}", crate::i18n::tr("Не удалось обновить:"), dl.error), ui::BAD);
-                u.gap(4.0);
+        if u.button("Уже есть — указать, где лежит…", false) {
+            if let Some(p) = crate::zapret::pick(u.hwnd) {
+                set("zapret_desk", json!(p.display().to_string()));
             }
-            if u.button("Обновить Zapret Desk", true) {
-                crate::zapret::update(path.clone());
-            }
-            u.gap(10.0);
         }
+        return;
+    };
+    // запомнить, где нашли (быстрее в следующий раз и виджет знает)
+    if s.zapret_path != path.display().to_string() && path.extension().map_or(false, |x| x.eq_ignore_ascii_case("exe")) {
+        set("zapret_desk", json!(path.display().to_string()));
     }
+    u.gap(12.0);
     let (on, desk) = s.zapret;
     crate::zapret::check_services(60);
     let sv = crate::zapret::svc();
-    u.section("Zapret Desk");
+    u.section("Обход блокировок");
     u.text(if on { "Обход блокировок работает (winws запущен)." } else { "Обход блокировок выключен (winws не запущен)." },
            if on { ui::GOOD } else { ui::BAD });
     u.gap(4.0);
@@ -709,10 +654,8 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
         u.list_row(name, &t, c, false);
     }
     u.gap(6.0);
+    let _ = desk;
     u.row(|u| {
-        if u.button(if desk { "Zapret Desk открыт — показать" } else { "Открыть Zapret Desk" }, true) {
-            shell_open(&path.display().to_string());
-        }
         if u.button("Проверить Discord и YouTube", false) {
             crate::zapret::check_services(0);
         }
@@ -722,12 +665,6 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
             }
         }
     });
-    u.gap(4.0);
-    let vtxt = match have {
-        Some(v) => format!("{}  ·  {} {}", path.display(), crate::i18n::tr("версия"), crate::zapret::ver_str(v)),
-        None => path.display().to_string(),
-    };
-    u.text(&vtxt, ui::DIM);
     u.gap(12.0);
     u.section("На виджете");
     let mut v = s.widget_zapret;
@@ -751,5 +688,33 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
         }
         u.gap(2.0);
         u.text("Плашка зелёная — обход работает, жёлтая — работает, но Discord или YouTube не открывается, красная — выключен. Точки: открывается ли Discord (DS) и YouTube (YT).", ui::DIM);
+    }
+}
+
+/// Страница Replay Desk (клипы как ShadowPlay).
+pub(crate) fn replay_body(u: &mut ui::Ui) {
+    let about = ["Держит в памяти последние секунды экрана со звуком — как ShadowPlay.",
+                 "Ctrl+Alt+F8 сохраняет 30 секунд, Ctrl+Alt+F9 — минуту, в MP4.",
+                 "Кодирует видеокартой (NVIDIA, AMD, Intel), игре почти не мешает.",
+                 "Клип можно залить в LomCloud и сразу получить ссылку."];
+    if crate::extras::page(u, &crate::extras::REPLAY, &about, "").is_some() {
+        u.gap(12.0);
+        u.section("Горячие клавиши");
+        u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
+        u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
+    }
+}
+
+/// Страница Translate Desk (перевод с экрана и из буфера обмена).
+pub(crate) fn translate_body(u: &mut ui::Ui) {
+    let about = ["Выделяешь область экрана — программа распознаёт текст и переводит.",
+                 "Переводит и скопированный текст: Ctrl+Alt+Y.",
+                 "Текст распознаётся на компьютере (OCR Windows), перевод — Google.",
+                 "Перевод сразу копируется, последние переводы хранятся в истории."];
+    if crate::extras::page(u, &crate::extras::TRANSLATE, &about, "").is_some() {
+        u.gap(12.0);
+        u.section("Горячие клавиши");
+        u.list_row("Ctrl + Alt + T", "перевести область экрана", ui::FG, false);
+        u.list_row("Ctrl + Alt + Y", "перевести скопированное", ui::FG, false);
     }
 }

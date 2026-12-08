@@ -1,0 +1,493 @@
+//! Буфер повтора: ffmpeg непрерывно пишет экран (и звук из audio.rs) кусками по 2 секунды,
+//! старые куски удаляются. «Сохранить» склеивает последние куски в MP4 без перекодирования.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use std::os::windows::process::CommandExt;
+
+use desk::common::{cfg_b, cfg_n, cfg_s};
+
+const NO_WINDOW: u32 = 0x0800_0000;
+pub const SEG: f64 = 2.0;
+
+#[derive(Clone, Default)]
+pub struct Status {
+    pub running: bool,
+    pub since: Option<Instant>,
+    pub encoder: String,
+    pub error: String,
+    pub saving: bool,
+    pub last_clip: Option<PathBuf>,
+    pub ffmpeg: Option<PathBuf>,
+    pub probing: bool,
+}
+
+pub static STATUS: Mutex<Status> = Mutex::new(Status {
+    running: false, since: None, encoder: String::new(), error: String::new(), saving: false, last_clip: None,
+    ffmpeg: None, probing: false,
+});
+
+struct Rec {
+    child: Child,
+    run: Arc<AtomicBool>,
+    audio: Option<std::thread::JoinHandle<()>>,
+}
+
+static REC: Mutex<Option<Rec>> = Mutex::new(None);
+
+pub fn status() -> Status {
+    STATUS.lock().unwrap().clone()
+}
+
+fn set_err(e: impl Into<String>) {
+    STATUS.lock().unwrap().error = e.into();
+}
+
+// ------------------------------------------------------------------ пути
+
+pub fn base_dir() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into())).join("ReplayDesk")
+}
+
+pub fn buffer_dir() -> PathBuf {
+    let p = base_dir().join("buffer");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+pub fn clips_dir() -> PathBuf {
+    let s = cfg_s("folder");
+    let p = if s.is_empty() {
+        videos_dir().join("Replay Desk")
+    } else {
+        PathBuf::from(s)
+    };
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+fn videos_dir() -> PathBuf {
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath};
+    unsafe {
+        let mut p: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_Videos, 0, std::ptr::null_mut(), &mut p) == 0 && !p.is_null() {
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            windows_sys::Win32::System::Com::CoTaskMemFree(p as _);
+            return PathBuf::from(s);
+        }
+    }
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Videos")
+}
+
+/// Где взять ffmpeg: рядом с программой, в старой папке Replay Desk, в скачанной, на рабочем столе, в PATH.
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    let mut c = vec![
+        desk::common::app_dir().join("tools").join("ffmpeg.exe"),
+        desk::common::app_dir().join("ffmpeg.exe"),
+        base_dir().join("App").join("tools").join("ffmpeg.exe"),
+        base_dir().join("ffmpeg").join("ffmpeg.exe"),
+    ];
+    if let Some(d) = desk::util::desktop_dir() {
+        c.push(d.join("ffmpeg.exe"));
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for d in path.split(';') {
+            c.push(PathBuf::from(d).join("ffmpeg.exe"));
+        }
+    }
+    c.into_iter().find(|p| p.is_file())
+}
+
+fn ffmpeg_cmd(ff: &Path) -> Command {
+    let mut c = Command::new(ff);
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+// ------------------------------------------------------------------ видеокарта
+
+/// Какой кодировщик работает на этом ПК: NVIDIA → AMD → Intel → процессор.
+pub fn probe(ff: PathBuf) {
+    {
+        let mut s = STATUS.lock().unwrap();
+        if s.probing {
+            return;
+        }
+        s.probing = true;
+        s.ffmpeg = Some(ff.clone());
+    }
+    std::thread::spawn(move || {
+        let mut found = "libx264";
+        for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+            let ok = ffmpeg_cmd(&ff)
+                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=640x360:rate=30",
+                       "-frames:v", "5", "-c:v", enc, "-f", "null", "-"])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .status().map_or(false, |s| s.success());
+            if ok {
+                found = enc;
+                break;
+            }
+        }
+        let mut s = STATUS.lock().unwrap();
+        s.encoder = found.into();
+        s.probing = false;
+    });
+}
+
+pub fn encoder_label(e: &str) -> &'static str {
+    match e {
+        "h264_nvenc" => "видеокарта NVIDIA (NVENC)",
+        "h264_amf" => "видеокарта AMD",
+        "h264_qsv" => "видеокарта Intel",
+        "libx264" => "процессор",
+        _ => "проверяю видеокарту…",
+    }
+}
+
+// ------------------------------------------------------------------ запись
+
+pub fn start() {
+    stop();
+    let Some(ff) = find_ffmpeg() else {
+        set_err("Нет FFmpeg — скачай его на вкладке «Настройки».");
+        return;
+    };
+    let enc = {
+        let s = STATUS.lock().unwrap();
+        if s.encoder.is_empty() { "libx264".to_string() } else { s.encoder.clone() }
+    };
+    // чистый буфер
+    let dir = buffer_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let fps = if cfg_n("fps", 30.0) >= 60.0 { 60 } else { 30 };
+    let (w, h) = match cfg_n("res", 1.0) as i32 {
+        0 => (1280, 720),
+        2 => (0, 0),
+        _ => (1920, 1080),
+    };
+    // качество: 0 — меньше места, 1 — обычное, 2 — лучше
+    let q = [30, 25, 20][(cfg_n("quality", 1.0) as usize).min(2)];
+    let sys = cfg_b("sys_audio", true);
+    let mic = cfg_b("mic", false);
+    let audio = sys || mic;
+
+    let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostats".into()];
+    if cfg_n("capture", 0.0) as i32 == 1 {
+        // DXGI: быстрее и меньше грузит игру, но нужен Windows 10 и нет курсора в некоторых играх
+        a.extend(["-f", "lavfi", "-i"].map(String::from));
+        a.push(format!("ddagrab=output_idx=0:framerate={fps}:draw_mouse=1,hwdownload,format=bgra"));
+    } else {
+        a.extend(["-thread_queue_size", "512", "-f", "gdigrab", "-draw_mouse", "1"].map(String::from));
+        a.extend(["-framerate".into(), fps.to_string(), "-i".into(), "desktop".into()]);
+    }
+    if audio {
+        a.extend(["-thread_queue_size", "2048", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"].map(String::from));
+    }
+    let mut vf = String::new();
+    if w > 0 {
+        vf.push_str(&format!("scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,"));
+    }
+    vf.push_str("scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
+    a.extend(["-map".into(), "0:v:0".into(), "-vf".into(), vf]);
+    let g = (fps as f64 * SEG) as i32;
+    let qs = q.to_string();
+    match enc.as_str() {
+        "h264_nvenc" => a.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", &qs, "-b:v", "0"].map(String::from)),
+        "h264_amf" => a.extend(["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", &qs, "-qp_p", &qs].map(String::from)),
+        "h264_qsv" => a.extend(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", &qs].map(String::from)),
+        _ => a.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", &qs].map(String::from)),
+    }
+    // ключевой кадр ровно раз в кусок — тогда клип режется точно и без перекодирования
+    a.extend(["-g".into(), g.to_string(), "-bf".into(), "0".into(), "-force_key_frames".into(), format!("expr:gte(t,n_forced*{SEG})")]);
+    if audio {
+        a.extend(["-map", "1:a:0", "-c:a", "aac", "-b:a", "160k", "-af", "aresample=async=1000:first_pts=0"].map(String::from));
+    } else {
+        a.push("-an".into());
+    }
+    a.extend(["-f", "segment", "-segment_time", "2", "-segment_format", "matroska", "-reset_timestamps", "1"].map(String::from));
+    a.push(dir.join("chunk-%08d.mkv").display().to_string());
+
+    let log = std::fs::File::create(base_dir().join("ffmpeg.log")).ok();
+    let mut cmd = ffmpeg_cmd(&ff);
+    cmd.args(&a).stdin(if audio { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null());
+    cmd.stderr(log.map(Stdio::from).unwrap_or(Stdio::null()));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            set_err(format!("Не запустился FFmpeg: {e}"));
+            return;
+        }
+    };
+    let run = Arc::new(AtomicBool::new(true));
+    let audio_h = child.stdin.take().map(|p| crate::audio::spawn(p, sys, mic, run.clone()));
+    *REC.lock().unwrap() = Some(Rec { child, run: run.clone(), audio: audio_h });
+    {
+        let mut s = STATUS.lock().unwrap();
+        s.running = true;
+        s.since = Some(Instant::now());
+        s.error.clear();
+    }
+    // сторож: удаляет старые куски и замечает, если ffmpeg упал
+    std::thread::spawn(move || {
+        while run.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(2));
+            let keep = ((cfg_n("max_len", 60.0).max(30.0) + 10.0) / SEG) as usize + 2;
+            let mut ch = chunks();
+            if ch.len() > keep {
+                for p in ch.drain(..ch.len() - keep) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            let dead = REC.lock().unwrap().as_mut().map_or(false, |r| matches!(r.child.try_wait(), Ok(Some(_))));
+            if dead && run.load(Ordering::Relaxed) {
+                let tail = std::fs::read_to_string(base_dir().join("ffmpeg.log")).unwrap_or_default();
+                let last = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
+                stop();
+                set_err(format!("Запись остановилась. {last}"));
+                crate::wake(crate::EV_ERROR);
+                break;
+            }
+        }
+    });
+}
+
+pub fn stop() {
+    let rec = REC.lock().unwrap().take();
+    if let Some(mut r) = rec {
+        r.run.store(false, Ordering::Relaxed);
+        if let Some(h) = r.audio.take() {
+            let _ = h.join(); // закрывает stdin ffmpeg
+        }
+        // ffmpeg дописывает текущий кусок (после конца звука); если не вышел за 1.5 с — принудительно
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(1500) {
+            if matches!(r.child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = r.child.kill();
+        let _ = r.child.wait();
+    }
+    let mut s = STATUS.lock().unwrap();
+    s.running = false;
+    s.since = None;
+}
+
+/// Готовые куски буфера по порядку (последний ещё пишется — его не берём).
+fn chunks() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(buffer_dir()).map(|rd| {
+        rd.flatten().map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("chunk-") && n.ends_with(".mkv")))
+            .collect()
+    }).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Сколько секунд накоплено в буфере.
+pub fn buffered() -> f64 {
+    (chunks().len().saturating_sub(1)) as f64 * SEG
+}
+
+/// Сохранить последние `secs` секунд в MP4 (в фоне). Результат — в STATUS.last_clip.
+pub fn save(secs: u32) {
+    {
+        let mut s = STATUS.lock().unwrap();
+        if s.saving || !s.running {
+            return;
+        }
+        s.saving = true;
+    }
+    std::thread::spawn(move || {
+        let res = save_now(secs);
+        let mut s = STATUS.lock().unwrap();
+        s.saving = false;
+        match res {
+            Ok(p) => {
+                s.last_clip = Some(p);
+                drop(s);
+                crate::wake(crate::EV_SAVED);
+            }
+            Err(e) => {
+                s.error = e;
+                drop(s);
+                crate::wake(crate::EV_ERROR);
+            }
+        }
+    });
+}
+
+fn save_now(secs: u32) -> Result<PathBuf, String> {
+    let ff = find_ffmpeg().ok_or("нет FFmpeg")?;
+    let mut ch = chunks();
+    ch.pop(); // пишется прямо сейчас
+    if ch.is_empty() {
+        return Err("Буфер ещё пустой — подожди пару секунд.".into());
+    }
+    let need = (secs as f64 / SEG).ceil() as usize + 1;
+    let take: Vec<PathBuf> = ch[ch.len().saturating_sub(need)..].to_vec();
+    // копируем куски, чтобы сторож не удалил их во время склейки
+    let tmp = base_dir().join("export");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let mut list = String::new();
+    for (i, p) in take.iter().enumerate() {
+        let dst = tmp.join(format!("part-{i:03}.mkv"));
+        std::fs::copy(p, &dst).map_err(|e| e.to_string())?;
+        list.push_str(&format!("file 'part-{i:03}.mkv'\n"));
+    }
+    std::fs::write(tmp.join("concat.txt"), list).map_err(|e| e.to_string())?;
+    let joined = tmp.join("joined.mkv");
+    let ok = ffmpeg_cmd(&ff).current_dir(&tmp)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "concat.txt", "-c", "copy", "joined.mkv"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success());
+    if !ok {
+        return Err("Не удалось склеить запись.".into());
+    }
+    let name = format!("Replay-{}.mp4", stamp());
+    let out = clips_dir().join(&name);
+    let part = out.with_extension("partial.mp4");
+    // последние secs секунд (по ключевым кадрам — они каждые 2 с) и «быстрый старт» для плееров
+    let ok = ffmpeg_cmd(&ff)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-sseof", &format!("-{secs}"), "-i"])
+        .arg(&joined)
+        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&part)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success());
+    let _ = std::fs::remove_dir_all(&tmp);
+    if !ok {
+        let _ = std::fs::remove_file(&part);
+        return Err("Не удалось сохранить клип.".into());
+    }
+    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn stamp() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        format!("{:04}-{:02}-{:02}-{:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    }
+}
+
+/// Последние клипы в папке: (путь, размер, когда изменён).
+pub fn recent(n: usize) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut v: Vec<(PathBuf, u64, SystemTime)> = std::fs::read_dir(clips_dir()).map(|rd| {
+        rd.flatten().filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?.to_string();
+            if !name.to_lowercase().ends_with(".mp4") || name.ends_with(".partial.mp4") {
+                return None;
+            }
+            let m = e.metadata().ok()?;
+            Some((p, m.len(), m.modified().ok()?))
+        }).collect()
+    }).unwrap_or_default();
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.truncate(n);
+    v
+}
+
+// ------------------------------------------------------------------ скачать FFmpeg
+
+#[derive(Clone, Default)]
+pub struct Dl {
+    pub running: bool,
+    pub progress: f64,
+    pub stage: String,
+    pub error: String,
+}
+
+pub static DL: Mutex<Dl> = Mutex::new(Dl { running: false, progress: 0.0, stage: String::new(), error: String::new() });
+
+const FFMPEG_ZIP: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+
+/// Скачать FFmpeg (сборка BtbN с GitHub) и распаковать в %LOCALAPPDATA%\ReplayDesk\ffmpeg.
+pub fn download_ffmpeg() {
+    {
+        let mut d = DL.lock().unwrap();
+        if d.running {
+            return;
+        }
+        *d = Dl { running: true, stage: "Скачиваю FFmpeg…".into(), ..Default::default() };
+    }
+    std::thread::spawn(|| {
+        let r = (|| -> Result<PathBuf, String> {
+            let body = get_follow(FFMPEG_ZIP)?;
+            DL.lock().unwrap().stage = "Распаковываю…".into();
+            let dir = base_dir().join("ffmpeg");
+            let tmp = base_dir().join("ffmpeg-dl");
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            let zip = tmp.join("ffmpeg.zip");
+            std::fs::write(&zip, body).map_err(|e| e.to_string())?;
+            // tar.exe есть в Windows 10 и 11 и умеет zip
+            let ok = Command::new("tar").creation_flags(NO_WINDOW).current_dir(&tmp).args(["-xf", "ffmpeg.zip"])
+                .status().map_or(false, |s| s.success());
+            if !ok {
+                return Err("не удалось распаковать архив".into());
+            }
+            let bin = walk_find(&tmp, "ffmpeg.exe").ok_or("в архиве нет ffmpeg.exe")?;
+            let _ = std::fs::create_dir_all(&dir);
+            std::fs::copy(&bin, dir.join("ffmpeg.exe")).map_err(|e| e.to_string())?;
+            if let Some(probe) = bin.parent().map(|p| p.join("ffprobe.exe")) {
+                let _ = std::fs::copy(probe, dir.join("ffprobe.exe"));
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            Ok(dir.join("ffmpeg.exe"))
+        })();
+        let mut d = DL.lock().unwrap();
+        d.running = false;
+        match r {
+            Ok(p) => {
+                d.stage = "Готово".into();
+                drop(d);
+                probe(p);
+            }
+            Err(e) => d.error = e,
+        }
+        drop(STATUS.lock());
+        crate::wake(crate::EV_REDRAW);
+    });
+}
+
+/// GET с переходами по перенаправлениям (GitHub отдаёт файл с другого адреса).
+fn get_follow(url: &str) -> Result<Vec<u8>, String> {
+    // WinHTTP сам ходит по перенаправлениям — достаточно одного запроса
+    let r = desk::common::http("GET", url, &[], &[], |p| DL.lock().unwrap().progress = p)?;
+    if r.status != 200 || r.body.len() < 1_000_000 {
+        return Err(format!("сервер ответил {}", r.status));
+    }
+    DL.lock().unwrap().progress = 1.0;
+    Ok(r.body)
+}
+
+fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if let Some(f) = walk_find(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().map_or(false, |n| n.eq_ignore_ascii_case(name)) {
+            return Some(p);
+        }
+    }
+    None
+}
