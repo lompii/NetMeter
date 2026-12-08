@@ -617,7 +617,7 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
 pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
     let found = crate::zapret::find_desk(&s.zapret_path);
     let dl = crate::zapret::dl();
-    if found.is_none() || dl.running {
+    if found.is_none() || (dl.running && !dl.update) {
         u.section("Zapret Desk — Discord и YouTube без блокировок");
         for t in ["Программа для обхода блокировок и замедления Discord и YouTube (для России).",
                   "Внутри — проверенные сборки zapret: Flowseal zapret-discord-youtube и bol-van zapret.",
@@ -656,8 +656,42 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
         if s.zapret_path != p.display().to_string() {
             set("zapret_desk", json!(p.display().to_string()));
         }
-        u.text("Готово — Zapret Desk на рабочем столе.", ui::GOOD);
+        if dl.update {
+            u.text(if s.zapret.1 { "Zapret Desk обновлён — перезапусти его, чтобы включилась новая версия." } else { "Zapret Desk обновлён." }, ui::GOOD);
+        } else {
+            u.text("Готово — Zapret Desk на рабочем столе.", ui::GOOD);
+        }
         u.gap(6.0);
+    }
+    // после обновления запущенного Zapret Desk остаётся старый файл .old — убираем, когда он закрыт
+    if !s.zapret.1 {
+        let old = path.with_extension("old.exe");
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    // версия: установленная и на GitHub
+    crate::zapret::check_latest(3600);
+    let have = crate::zapret::file_version(&path);
+    let latest = crate::zapret::latest().ver;
+    if dl.running && dl.update {
+        u.text(&format!("{} {:.0}%", crate::i18n::tr("Обновляю Zapret Desk…"), dl.progress * 100.0), ui::DIM);
+        u.gap(4.0);
+        u.progress(dl.progress);
+        u.gap(8.0);
+    } else if let (Some(h), Some(l)) = (have, latest) {
+        if l > h {
+            u.text(&format!("{} {} → {}", crate::i18n::tr("Есть новая версия Zapret Desk:"), crate::zapret::ver_str(h), crate::zapret::ver_str(l)), ui::FG);
+            u.gap(4.0);
+            if !dl.error.is_empty() {
+                u.text(&format!("{} {}", crate::i18n::tr("Не удалось обновить:"), dl.error), ui::BAD);
+                u.gap(4.0);
+            }
+            if u.button("Обновить Zapret Desk", true) {
+                crate::zapret::update(path.clone());
+            }
+            u.gap(10.0);
+        }
     }
     let (on, desk) = s.zapret;
     crate::zapret::check_services(60);
@@ -689,7 +723,11 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
         }
     });
     u.gap(4.0);
-    u.text(&path.display().to_string(), ui::DIM);
+    let vtxt = match have {
+        Some(v) => format!("{}  ·  {} {}", path.display(), crate::i18n::tr("версия"), crate::zapret::ver_str(v)),
+        None => path.display().to_string(),
+    };
+    u.text(&vtxt, ui::DIM);
     u.gap(12.0);
     u.section("На виджете");
     let mut v = s.widget_zapret;

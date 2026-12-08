@@ -101,9 +101,11 @@ pub struct Dl {
     pub progress: f64,
     pub error: String,
     pub done: Option<PathBuf>,
+    /// это было обновление уже установленного (а не первое скачивание)
+    pub update: bool,
 }
 
-static DL: Mutex<Dl> = Mutex::new(Dl { running: false, progress: 0.0, error: String::new(), done: None });
+static DL: Mutex<Dl> = Mutex::new(Dl { running: false, progress: 0.0, error: String::new(), done: None, update: false });
 
 pub fn dl() -> Dl {
     DL.lock().unwrap().clone()
@@ -116,14 +118,23 @@ const URLS: [&str; 2] = [
 
 /// Скачать Zapret Desk с GitHub на рабочий стол.
 pub fn download() {
+    fetch(None);
+}
+
+/// Обновить уже установленный Zapret Desk по этому пути.
+pub fn update(path: PathBuf) {
+    fetch(Some(path));
+}
+
+fn fetch(replace: Option<PathBuf>) {
     {
         let mut g = DL.lock().unwrap();
         if g.running {
             return;
         }
-        *g = Dl { running: true, ..Default::default() };
+        *g = Dl { running: true, update: replace.is_some(), ..Default::default() };
     }
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         let mut last = String::new();
         let mut data = None;
         for u in URLS {
@@ -137,11 +148,28 @@ pub fn download() {
                 Err(e) => last = e,
             }
         }
-        let res = data.ok_or(last).and_then(|b| {
-            let dir = desktop_dir().ok_or("не нашёл рабочий стол")?;
-            let path = dir.join("ZapretDesk.exe");
-            std::fs::write(&path, b).map_err(|e| e.to_string())?;
-            Ok(path)
+        let res = data.ok_or(last).and_then(|b| match &replace {
+            Some(path) => {
+                // запущенный exe нельзя перезаписать, но можно переименовать: старый → .old,
+                // новый кладём на его место; .old удалим при следующей проверке
+                let old = path.with_extension("old.exe");
+                let _ = std::fs::remove_file(&old);
+                let moved = std::fs::rename(path, &old).is_ok();
+                if let Err(e) = std::fs::write(path, &b) {
+                    if moved {
+                        let _ = std::fs::rename(&old, path);
+                    }
+                    return Err(e.to_string());
+                }
+                let _ = std::fs::remove_file(&old); // не запущен — удалится сразу
+                Ok(path.clone())
+            }
+            None => {
+                let dir = desktop_dir().ok_or("не нашёл рабочий стол")?;
+                let path = dir.join("ZapretDesk.exe");
+                std::fs::write(&path, b).map_err(|e| e.to_string())?;
+                Ok(path)
+            }
         });
         let mut g = DL.lock().unwrap();
         g.running = false;
@@ -152,5 +180,77 @@ pub fn download() {
             }
             Err(e) => g.error = e,
         }
+    });
+}
+
+// ---------------------------------------------------------------- версии: установленная и на GitHub
+
+/// Версия exe из его свойств (FileVersion), например (1, 4, 5).
+pub fn file_version(p: &std::path::Path) -> Option<(u32, u32, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    if !p.extension().map_or(false, |e| e.eq_ignore_ascii_case("exe")) {
+        return None;
+    }
+    let wp = w(&p.display().to_string());
+    unsafe {
+        let n = GetFileVersionInfoSizeW(wp.as_ptr(), std::ptr::null_mut());
+        if n == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; n as usize];
+        if GetFileVersionInfoW(wp.as_ptr(), 0, n, buf.as_mut_ptr() as *mut _) == 0 {
+            return None;
+        }
+        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        let root = w("\\");
+        if VerQueryValueW(buf.as_ptr() as *const _, root.as_ptr(), &mut info, &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let fi = &*(info as *const VS_FIXEDFILEINFO);
+        Some((fi.dwFileVersionMS >> 16, fi.dwFileVersionMS & 0xffff, fi.dwFileVersionLS >> 16))
+    }
+}
+
+pub fn parse_ver(s: &str) -> Option<(u32, u32, u32)> {
+    let mut it = s.trim().trim_start_matches('v').split('.').map(|x| x.trim().parse::<u32>().ok());
+    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+}
+
+pub fn ver_str(v: (u32, u32, u32)) -> String {
+    format!("{}.{}.{}", v.0, v.1, v.2)
+}
+
+#[derive(Clone, Default)]
+pub struct Latest {
+    pub ver: Option<(u32, u32, u32)>,
+    pub busy: bool,
+    pub at: Option<Instant>,
+}
+
+static LATEST: Mutex<Latest> = Mutex::new(Latest { ver: None, busy: false, at: None });
+
+pub fn latest() -> Latest {
+    LATEST.lock().unwrap().clone()
+}
+
+/// Узнать в фоне, какая версия Zapret Desk лежит на GitHub (файл extras/ZapretDesk.version).
+pub fn check_latest(every: u64) {
+    {
+        let mut g = LATEST.lock().unwrap();
+        if g.busy || g.at.map_or(false, |t| t.elapsed().as_secs() < every) {
+            return;
+        }
+        g.busy = true;
+        g.at = Some(Instant::now());
+    }
+    std::thread::spawn(|| {
+        let v = crate::net::https_get("raw.githubusercontent.com", "/lompii/NetMeter/main/extras/ZapretDesk.version")
+            .and_then(|b| parse_ver(&String::from_utf8_lossy(&b)));
+        let mut g = LATEST.lock().unwrap();
+        if v.is_some() {
+            g.ver = v;
+        }
+        g.busy = false;
     });
 }
