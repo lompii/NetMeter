@@ -106,7 +106,11 @@ pub fn record_stop() {
 
 fn export_video(from: u64, to: u64) -> Result<PathBuf, String> {
     let ff = find_ffmpeg().ok_or("нет FFmpeg")?;
-    let parts: Vec<PathBuf> = chunks().into_iter().filter(|p| (from..=to).contains(&chunk_no(p))).collect();
+    let mut parts: Vec<PathBuf> = chunks().into_iter().filter(|p| (from..=to).contains(&chunk_no(p))).collect();
+    // буфер уже остановлен: последний кусок мог оборваться на полуслове — без него надёжнее
+    if to == u64::MAX && parts.len() > 1 {
+        parts.pop();
+    }
     if parts.is_empty() {
         return Err("Запись слишком короткая.".into());
     }
@@ -247,12 +251,12 @@ pub fn encoder_label(e: &str) -> &'static str {
 // ------------------------------------------------------------------ запись
 
 pub fn start() {
-    // идёт склейка записи — подождать, иначе удалим её куски
+    stop();
+    // идёт склейка записи (в том числе только что остановленной) — подождать, иначе удалим её куски
     let t = Instant::now();
-    while EXPORTING.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(120) {
+    while EXPORTING.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(300) {
         std::thread::sleep(Duration::from_millis(200));
     }
-    stop();
     let Some(ff) = find_ffmpeg() else {
         set_err("Нет FFmpeg — скачай его на вкладке «Настройки».");
         return;
