@@ -47,6 +47,7 @@ pub(crate) struct Snap {
     ov_low: bool,
     ov_gpu: bool,
     ov_cpu: bool,
+    ov_mem: bool,
     ov_graph: String,
     ov_style: String,
     ov_opacity: f64,
@@ -103,6 +104,7 @@ pub(crate) fn snap() -> Option<Snap> {
             ov_low: a.cfg.b("ov_low"),
             ov_gpu: a.cfg.b("ov_gpu"),
             ov_cpu: a.cfg.b("ov_cpu"),
+            ov_mem: a.cfg.b("ov_mem"),
             ov_graph: a.cfg.s("ov_graph"),
             ov_style: a.cfg.s("ov_style"),
             ov_opacity: a.cfg.f("ov_opacity").unwrap_or(1.0),
@@ -353,12 +355,16 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                 u.text("Для FPS нужен запуск от имени администратора.", ui::DIM);
                 u.gap(6.0);
                 for (key, label, cur) in [("ov_low", "1% low — насколько сильны просадки FPS", s.ov_low),
-                                          ("ov_gpu", "Видеокарта: загрузка и температура (NVIDIA)", s.ov_gpu),
-                                          ("ov_cpu", "Процессор: загрузка", s.ov_cpu)] {
+                                          ("ov_gpu", "Видеокарта: загрузка и температура", s.ov_gpu),
+                                          ("ov_cpu", "Процессор: загрузка и температура", s.ov_cpu),
+                                          ("ov_mem", "Видеопамять и оперативная память", s.ov_mem)] {
                     let mut v = cur;
                     if u.check(label, &mut v) {
                         set(key, json!(v));
                     }
+                }
+                if s.ov_cpu {
+                    u.text("Температуру процессора Windows не отдаёт — её покажет, если запущен HWiNFO (с «Shared Memory Support») или LibreHardwareMonitor (с «Remote Web Server»).", ui::DIM);
                 }
                 u.gap(8.0);
                 u.text("График в оверлее:", ui::FG);

@@ -815,8 +815,8 @@ impl App {
 
     /// Доп. показатели: 1% low, видеокарта, процессор (что включено в настройках).
     fn ov_extra(&mut self) -> Vec<(String, u32)> {
-        let (want_gpu, want_cpu) = (self.cfg.b("ov_gpu"), self.cfg.b("ov_cpu"));
-        self.ov.hw.update(want_gpu, want_cpu);
+        let (want_gpu, want_cpu, want_mem) = (self.cfg.b("ov_gpu"), self.cfg.b("ov_cpu"), self.cfg.b("ov_mem"));
+        self.ov.hw.update(want_gpu, want_cpu, want_mem);
         let mut v = Vec::new();
         if self.cfg.b("ov_low") && self.cfg.b("overlay_fps") {
             if let Some(l) = self.ov.fps.low.get() {
@@ -831,7 +831,18 @@ impl App {
         }
         if want_cpu {
             if let Some(c) = self.ov.hw.cpu {
-                v.push((format!("CPU {c:.0}%"), load_color(c)));
+                let t = self.ov.hw.cpu_temp;
+                let ts = t.map(|t| format!(" {t:.0}°")).unwrap_or_default();
+                v.push((format!("CPU {c:.0}%{ts}"), t.map_or(load_color(c), |t| temp_color(t.round() as u32))));
+            }
+        }
+        if want_mem {
+            let gb = |b: u64| b as f64 / 1024f64.powi(3);
+            if let Some((used, total)) = self.ov.hw.vram {
+                v.push((format!("VRAM {:.1}/{:.0}", gb(used), gb(total)), load_color(100.0 * used as f64 / total as f64)));
+            }
+            if let Some((used, total)) = self.ov.hw.ram {
+                v.push((format!("RAM {:.1}/{:.0}", gb(used), gb(total)), load_color(100.0 * used as f64 / total as f64)));
             }
         }
         v
