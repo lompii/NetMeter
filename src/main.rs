@@ -24,6 +24,7 @@ mod zapret;
 mod extras;
 mod hw;
 mod lan;
+mod oui;
 mod settings;
 mod banner;
 mod store;

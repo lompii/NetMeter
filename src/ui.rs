@@ -54,6 +54,9 @@ struct Form {
     hits: Vec<RECT>,
     width: i32,
     height: i32,
+    /// последний нарисованный кадр: показываем его, если новый кадр пропущен (данные заняты),
+    /// иначе окно на миг пустеет — это и было «мигание» при наведении на пункты меню
+    last: HBITMAP,
 }
 
 thread_local! {
@@ -152,6 +155,7 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         let fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
         FORMS.with(|m| m.borrow_mut().insert(hwnd as isize, Form {
             ui: Some(ui), edits: HashMap::new(), fonts, hits: Vec::new(), width: cw, height: 0,
+            last: std::ptr::null_mut(),
         }));
         // первый проход — узнаём высоту, ставим окно по центру (на треть сверху)
         run(hwnd, None, None);
@@ -203,6 +207,10 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         if ui.skipped {
             // данных сейчас нет (программа занята, например открыто меню) — окно оставляем как было
             form.edits = std::mem::take(&mut ui.edits);
+            if let (Some(dc), false) = (paint, form.last.is_null()) {
+                SelectObject(mem, form.last);
+                BitBlt(dc, 0, 0, form.width, height, mem, 0, 0, SRCCOPY);
+            }
             SelectObject(mem, old);
             DeleteObject(bmp);
             DeleteDC(mem);
@@ -229,7 +237,11 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             BitBlt(dc, 0, 0, form.width, height, mem, 0, 0, SRCCOPY);
         }
         SelectObject(mem, old);
-        DeleteObject(bmp);
+        // кадр храним до следующего
+        if !form.last.is_null() {
+            DeleteObject(form.last);
+        }
+        form.last = bmp;
         DeleteDC(mem);
         ReleaseDC(hwnd, wdc);
         if content_h != form.height {
@@ -335,6 +347,9 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 DeleteObject(f.fonts.norm);
                 DeleteObject(f.fonts.bold);
                 DeleteObject(f.fonts.big);
+                if !f.last.is_null() {
+                    DeleteObject(f.last);
+                }
             }
             0
         }
