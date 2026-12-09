@@ -282,13 +282,11 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
         if rows.is_empty() {
             u.text("Пока нет данных — NetMeter считает трафик программ с момента запуска.", ui::DIM);
         }
-        for (name, rx, tx) in rows.iter().take(14) {
-            let share = if total > 0.0 { format!("   {:.0}%", 100.0 * (rx + tx) / total) } else { String::new() };
+        // все программы, у кого набралось хоть 100 КБ — без непонятной строки «остальное»
+        let _ = sum;
+        for (name, rx, tx) in rows.iter().filter(|r| r.1 + r.2 >= 100.0 * 1024.0) {
+            let share = if total > 0.0 { format!("   {:.0}%", (100.0 * (rx + tx) / total).min(100.0)) } else { String::new() };
             u.list_row(&pretty(name), &format!("↓ {}   ↑ {}{share}", fmt_size(*rx), fmt_size(*tx)), ui::FG, false);
-        }
-        let rest: f64 = rows.iter().skip(14).map(|r| r.1 + r.2).sum::<f64>() + (total - sum).max(0.0);
-        if !rows.is_empty() && rest > 1024.0 * 1024.0 {
-            u.list_row("остальное", &fmt_size(rest), ui::DIM, false);
         }
     }
     true

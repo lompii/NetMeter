@@ -119,6 +119,38 @@ impl Usage {
     pub fn save(&self) {
         save_json(&self.path, &self.v);
     }
+    /// Запомнить счётчики адаптеров (и когда включился компьютер) — чтобы после перезапуска
+    /// NetMeter досчитать трафик, прошедший, пока он был закрыт (обновление, вылет, ручной выход).
+    pub fn remember(&mut self, counters: &std::collections::HashMap<u64, (u64, u64)>, boot: u64) {
+        let m: serde_json::Map<String, Value> = counters.iter().map(|(k, (r, t))| (k.to_string(), json!([r, t]))).collect();
+        self.v["counters"] = Value::Object(m);
+        self.v["boot"] = json!(boot);
+    }
+
+    /// Сколько прошло через адаптеры, пока NetMeter не работал: (принято, отправлено).
+    /// Только если компьютер с тех пор не перезагружался — иначе счётчики Windows обнулились.
+    pub fn missed(&self, now: &std::collections::HashMap<u64, (u64, u64)>, boot: u64) -> (u64, u64) {
+        let saved_boot = self.v["boot"].as_u64().unwrap_or(0);
+        if saved_boot == 0 || saved_boot.abs_diff(boot) > 10 {
+            return (0, 0);
+        }
+        let (mut rx, mut tx) = (0u64, 0u64);
+        if let Some(m) = self.v["counters"].as_object() {
+            for (k, v) in m {
+                let Ok(luid) = k.parse::<u64>() else { continue };
+                let (Some(r0), Some(t0)) = (v[0].as_u64(), v[1].as_u64()) else { continue };
+                if let Some((r, t)) = now.get(&luid) {
+                    // счётчик меньше сохранённого — адаптер переподключали, такого не считаем
+                    if *r >= r0 && *t >= t0 {
+                        rx += r - r0;
+                        tx += t - t0;
+                    }
+                }
+            }
+        }
+        (rx, tx)
+    }
+
     pub fn add(&mut self, day: &str, rx: u64, tx: u64, down: f64, up: f64) {
         let d = &mut self.v["days"][day];
         let (r0, t0) = (d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0),

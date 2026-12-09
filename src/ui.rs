@@ -61,6 +61,8 @@ struct Form {
 
 thread_local! {
     static FORMS: RefCell<HashMap<isize, Form>> = RefCell::new(HashMap::new());
+    /// где мышь над окном (по WM_MOUSEMOVE; убирается по WM_MOUSELEAVE)
+    static MOUSE: RefCell<HashMap<isize, (i32, i32)>> = RefCell::new(HashMap::new());
     static EDIT_BRUSH: RefCell<(u32, HBRUSH)> = RefCell::new((u32::MAX, std::ptr::null_mut()));
     /// цвета окон по теме: фон, карточка, кнопка, номер иконки
     static PAL: std::cell::Cell<(u32, u32, u32, u16)> = std::cell::Cell::new((0x161616, 0x212121, 0x2a2a2a, 0));
@@ -327,10 +329,15 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE,
                                           hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut t);
-            invalidate(hwnd);
+            let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+            let moved = MOUSE.with(|m| m.borrow_mut().insert(hwnd as isize, (x, y))) != Some((x, y));
+            if moved {
+                invalidate(hwnd);
+            }
             0
         }
         WM_MOUSELEAVE => {
+            MOUSE.with(|m| m.borrow_mut().remove(&(hwnd as isize)));
             invalidate(hwnd);
             0
         }
@@ -340,6 +347,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_DESTROY => {
             KillTimer(hwnd, 1);
+            MOUSE.with(|m| m.borrow_mut().remove(&(hwnd as isize)));
             if QUIT_ON_CLOSE.with(|q| q.get()) == hwnd as isize {
                 PostQuitMessage(0);
             }
@@ -587,15 +595,9 @@ impl Ui {
 
     /// Где мышь (координаты окна), если она над этим окном.
     pub fn mouse(&self) -> Option<(i32, i32)> {
-        unsafe {
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            if WindowFromPoint(pt) != self.hwnd {
-                return None;
-            }
-            ScreenToClient(self.hwnd, &mut pt);
-            Some((pt.x, pt.y))
-        }
+        // берём из сообщений мыши, а не «какое окно под курсором» каждый кадр: тот опрос иногда
+        // на миг возвращал другое окно, и подсветка пункта под неподвижной мышью мигала
+        MOUSE.with(|m| m.borrow().get(&(self.hwnd as isize)).copied())
     }
 
     /// Сменить частоту перерисовки (быстро — пока идёт анимация).

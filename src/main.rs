@@ -757,7 +757,15 @@ impl App {
             self.spd_hist.pop_front();
         }
         self.tick_n += 1;
-        if self.tick_n % 5 == 0 {
+        if self.tick_n == 1 {
+            // досчитать трафик, прошедший, пока NetMeter был закрыт (после обновления, вылета, выхода)
+            let (mrx, mtx) = self.usage.missed(&self.last, boot_time());
+            if mrx + mtx > 0 {
+                self.usage.add(&day, mrx, mtx, 0.0, 0.0);
+            }
+        }
+        if self.tick_n % 5 == 0 || self.tick_n == 1 {
+            self.usage.remember(&self.last, boot_time());
             self.usage.save();
         }
         self.auto_tick();
@@ -2012,4 +2020,11 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+}
+
+/// Когда включился компьютер (секунды Unix) — по нему узнаём, не обнулились ли счётчики адаптеров.
+fn boot_time() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+    now.saturating_sub(up)
 }
