@@ -359,8 +359,23 @@ pub fn page(u: &mut ui::Ui, e: &'static Extra, about: &[&str], saved: &str) -> O
     }
     let have = file_version(&path);
     // только что обновили — новая версия уже в файле, даже если GitHub ещё отдаёт старую цифру
-    let have = if d.done.is_some() && d.update { have.max(latest(e, 3600)) } else { have };
-    let lat = latest(e, 3600);
+    // открыли вкладку заново — сразу спросить GitHub о новой версии; пока вкладка открыта — раз в минуту
+    {
+        static SEEN: Mutex<Option<HashMap<&'static str, Instant>>> = Mutex::new(None);
+        let mut g = SEEN.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        let fresh = m.get(e.key).map_or(true, |t| t.elapsed().as_secs() > 5);
+        m.insert(e.key, Instant::now());
+        if fresh {
+            if let Some(l) = LATEST.lock().unwrap().as_mut().and_then(|m| m.get_mut(e.key)) {
+                if !l.busy {
+                    l.at = None;
+                }
+            }
+        }
+    }
+    let have = if d.done.is_some() && d.update { have.max(latest(e, 60)) } else { have };
+    let lat = latest(e, 60);
     u.section(e.title);
     let run = e.running();
     u.text(if run { "Запущена" } else { "Установлена, сейчас не запущена" }, if run { ui::GOOD } else { ui::DIM });
