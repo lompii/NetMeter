@@ -31,6 +31,16 @@ pub struct Line {
 
 /// Распознать BGRA-картинку и вернуть строки сверху вниз. `lang` пустой — все языки сразу.
 pub fn recognize_lines(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<Vec<Line>, String> {
+    // мелкий текст (чат в игре) OCR читает с ошибками — увеличиваем картинку в 2–3 раза
+    let k = if h < 160 { 3 } else if h < 700 { 2 } else { 1 };
+    let k = if w * k > 8000 || h * k > 8000 { 1 } else { k };
+    let big;
+    let (bgra, w, h) = if k > 1 {
+        big = upscale(bgra, w, h, k);
+        (&big[..], w * k, h * k)
+    } else {
+        (bgra, w, h)
+    };
     let r = (|| -> windows::core::Result<Vec<Line>> {
         let buf = CryptographicBuffer::CreateFromByteArray(bgra)?;
         let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied)?;
@@ -120,4 +130,26 @@ fn merge(mut runs: Vec<(String, Vec<Line>)>) -> Vec<Line> {
     base.sort_by(|a, b| (a.top + a.bottom).partial_cmp(&(b.top + b.bottom)).unwrap_or(std::cmp::Ordering::Equal)
         .then(a.left.partial_cmp(&b.left).unwrap_or(std::cmp::Ordering::Equal)));
     base
+}
+
+/// Увеличить BGRA-картинку в `k` раз (билинейно — буквы получаются гладкими, OCR так читает лучше).
+fn upscale(src: &[u8], w: u32, h: u32, k: u32) -> Vec<u8> {
+    let (nw, nh) = (w * k, h * k);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let px = |x: u32, y: u32, c: usize| src[((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize + c] as f32;
+    for y in 0..nh {
+        let fy = ((y as f32 + 0.5) / k as f32 - 0.5).max(0.0);
+        let (y0, ty) = (fy as u32, fy.fract());
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) / k as f32 - 0.5).max(0.0);
+            let (x0, tx) = (fx as u32, fx.fract());
+            let o = ((y * nw + x) * 4) as usize;
+            for c in 0..4 {
+                let a = px(x0, y0, c) + (px(x0 + 1, y0, c) - px(x0, y0, c)) * tx;
+                let b = px(x0, y0 + 1, c) + (px(x0 + 1, y0 + 1, c) - px(x0, y0 + 1, c)) * tx;
+                out[o + c] = (a + (b - a) * ty).round() as u8;
+            }
+        }
+    }
+    out
 }

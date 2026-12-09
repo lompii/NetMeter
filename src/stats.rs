@@ -1636,7 +1636,7 @@ impl App {
                 }
             }
             let hot = if light { 0x000000 } else { 0xffffff };
-            let col = if on { if st.key == "hud" { 0x111316 } else if st.key == "neon" { 0xffe0f6 } else { FG } } else { mix(DIM, hot, g) };
+            let col = if on { if st.key == "hud" { 0x111316 } else if st.key == "neon" { if light { 0x8c0b70 } else { 0xffe0f6 } } else { FG } } else { mix(DIM, hot, g) };
             p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &label, if on { F::Bold } else { F::Norm }, col, 0);
             hits.push((rc, Hit::Nav(i as u8)));
             yy += ih + s(4.0);

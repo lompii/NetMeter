@@ -96,11 +96,48 @@ fn set_dl(key: &'static str, f: impl FnOnce(&mut Dl)) {
     f(g.get_or_insert_with(HashMap::new).entry(key).or_default());
 }
 
-fn urls(name: &str) -> [String; 2] {
-    [
-        format!("https://raw.githubusercontent.com/lompii/NetMeter/main/extras/{name}"),
-        format!("https://github.com/lompii/NetMeter/raw/main/extras/{name}"),
-    ]
+/// Последний коммит репозитория: по нему файл берётся «как есть сейчас», а не из кэша GitHub,
+/// который после загрузки новой версии ещё несколько минут отдаёт старый файл.
+fn head_sha() -> Option<String> {
+    let b = crate::net::https_get("api.github.com", "/repos/lompii/NetMeter/commits/main")?;
+    let t = String::from_utf8_lossy(&b);
+    let i = t.find("\"sha\":\"")? + 7;
+    let sha: String = t[i..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (sha.len() == 40).then_some(sha)
+}
+
+fn bust() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn urls(name: &str) -> Vec<String> {
+    let mut v = Vec::new();
+    if let Some(sha) = head_sha() {
+        v.push(format!("https://raw.githubusercontent.com/lompii/NetMeter/{sha}/extras/{name}"));
+    }
+    v.push(format!("https://raw.githubusercontent.com/lompii/NetMeter/main/extras/{name}?t={}", bust()));
+    v.push(format!("https://github.com/lompii/NetMeter/raw/main/extras/{name}"));
+    v
+}
+
+/// Закрыть запущенную программу и открыть заново (после обновления).
+pub fn restart(e: &Extra, path: &std::path::Path) {
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    let lower = e.exe().to_lowercase();
+    for (pid, _, name) in processes() {
+        if name == lower {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 0);
+                    windows_sys::Win32::Foundation::CloseHandle(h);
+                }
+            }
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let _ = std::fs::remove_file(path.with_extension("old.exe"));
+    shell_open(&path.display().to_string());
 }
 
 /// Скачать и установить (или обновить по пути `replace`) в фоне.
@@ -113,9 +150,20 @@ pub fn install(e: &'static Extra, replace: Option<PathBuf>) {
         let key = e.key;
         let mut last = String::new();
         let mut data = None;
+        // какую версию ждём (если уже знаем) — чтобы не поставить старый файл из кэша
+        let want = LATEST.lock().unwrap().as_ref().and_then(|m| m.get(key)).and_then(|l| l.ver);
         for u in urls(&e.exe()) {
             match crate::update::http_get(&u, |p| set_dl(key, |d| d.progress = p)) {
                 Ok(b) if b.len() > 50_000 && b.starts_with(b"MZ") => {
+                    let tmp = std::env::temp_dir().join(format!("{}-{}.exe", e.name, bust()));
+                    let ver = std::fs::write(&tmp, &b).ok().and_then(|_| file_version(&tmp));
+                    let _ = std::fs::remove_file(&tmp);
+                    if let (Some(w), Some(v)) = (want, ver) {
+                        if v < w {
+                            last = format!("GitHub ещё отдаёт старую версию {} — попробуй через пару минут", ver_str(v));
+                            continue;
+                        }
+                    }
                     data = Some(b);
                     break;
                 }
@@ -254,7 +302,7 @@ pub fn latest(e: &'static Extra, every: u64) -> Option<(u32, u32, u32)> {
         l.busy = true;
         l.at = Some(Instant::now());
         std::thread::spawn(move || {
-            let v = crate::net::https_get("raw.githubusercontent.com", &format!("/lompii/NetMeter/main/extras/{}.version", e.name))
+            let v = crate::net::https_get("raw.githubusercontent.com", &format!("/lompii/NetMeter/main/extras/{}.version?t={}", e.name, bust()))
                 .and_then(|b| parse_ver(&String::from_utf8_lossy(&b)));
             let mut g = LATEST.lock().unwrap();
             if let Some(l) = g.as_mut().and_then(|m| m.get_mut(e.key)) {
@@ -310,13 +358,23 @@ pub fn page(u: &mut ui::Ui, e: &'static Extra, about: &[&str], saved: &str) -> O
         }
     }
     let have = file_version(&path);
+    // только что обновили — новая версия уже в файле, даже если GitHub ещё отдаёт старую цифру
+    let have = if d.done.is_some() && d.update { have.max(latest(e, 3600)) } else { have };
     let lat = latest(e, 3600);
     u.section(e.title);
     let run = e.running();
     u.text(if run { "Запущена" } else { "Установлена, сейчас не запущена" }, if run { ui::GOOD } else { ui::DIM });
     u.gap(4.0);
     if d.done.is_some() && d.update {
-        u.text(if run { "Обновлено — перезапусти программу, чтобы включилась новая версия." } else { "Обновлено." }, ui::GOOD);
+        if run && path.with_extension("old.exe").exists() {
+            u.text("Обновлено — новая версия включится после перезапуска.", ui::GOOD);
+            u.gap(4.0);
+            if u.button("Перезапустить сейчас", true) {
+                restart(e, &path);
+            }
+        } else {
+            u.text("Обновлено.", ui::GOOD);
+        }
         u.gap(4.0);
     }
     if d.running {

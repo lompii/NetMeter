@@ -1898,6 +1898,12 @@ fn main() {
             GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 0,
         };
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
+        if let (Some(a), Some(d)) = (std::env::args().nth(1), std::env::args().nth(2)) {
+            if a == "--banner-shot" {
+                crate::banner::shots(&d);
+                return;
+            }
+        }
         let light = taskbar_is_light();
         if !light {
             enable_dark_menus(hwnd);

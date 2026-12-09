@@ -21,6 +21,12 @@ pub struct Banner {
     bg: u32,
     /// шрифт символов-частиц Терминала (создаётся один раз)
     tfont: HFONT,
+    /// небо справа: верх, низ, насколько проступает поверх фона окна (0 — нет), с какого x
+    sky: (u32, u32, f64, f64),
+    /// цвет за объектами сцены (фон окна, смешанный с небом) — с ним смешиваются силуэты
+    back: u32,
+    /// время суток: 0 — день, 1 — рассвет/закат, 2 — ночь
+    phase: u8,
 }
 
 const BULBS: [u32; 6] = [0xef5350, 0xffd54f, 0x66bb6a, 0x42a5f5, 0xab47bc, 0xff7043];
@@ -121,7 +127,8 @@ impl Banner {
     pub fn new(key: &'static str, w: i32, h: i32, sc: f64) -> Banner {
         let mut b = Banner { key, w, h, sc, scene: std::ptr::null_mut(), parts: Vec::new(), clouds: Vec::new(), t: 0,
                              rng: 0x2545_F491_4F6C_DD1D ^ (w as u64) << 17 ^ std::process::id() as u64,
-                             style: "", bg: 0x1b1f25, tfont: std::ptr::null_mut() };
+                             style: "", bg: 0x1b1f25, tfont: std::ptr::null_mut(),
+                             sky: (0, 0, 0.0, 0.0), back: 0x1b1f25, phase: 0 };
         let n = match key { "ny" => 70, "winter" => 90, "spring" => 40, "autumn" => 28, _ => 0 };
         for _ in 0..n {
             let p = [b.rand(0.0, w as f64), b.rand(0.0, h as f64), b.rand(0.3, 1.2), b.rand(1.2, 3.2),
@@ -143,6 +150,7 @@ impl Banner {
     pub fn styled(mut self, style: &'static str, bg: u32) -> Banner {
         self.style = style;
         self.bg = bg;
+        self.back = bg;
         self
     }
 
@@ -389,8 +397,8 @@ impl Banner {
                 g.lines(&closed, alpha(col, 0.95 * tone), 1.3 * self.sc);
             }
             "terminal" => g.lines(&closed, alpha(col, 0.9 * tone), 1.0 * self.sc),
-            "hud" => g.polygon(pts, mix(self.bg, col, (0.62 * tone).min(1.0))),
-            _ => g.polygon(pts, mix(self.bg, col, (0.55 * tone).min(1.0))),
+            "hud" => g.polygon(pts, mix(self.back, col, (0.62 * tone).min(1.0))),
+            _ => g.polygon(pts, mix(self.back, col, (0.55 * tone).min(1.0))),
         }
     }
 
@@ -412,9 +420,9 @@ impl Banner {
                     let a = PI / 8.0 + PI * k as f64 / 4.0;
                     (x + rx * a.cos(), y + ry * a.sin())
                 }).collect();
-                g.polygon(&p, mix(self.bg, col, (0.62 * tone).min(1.0)));
+                g.polygon(&p, mix(self.back, col, (0.62 * tone).min(1.0)));
             }
-            _ => g.ellipse(x - rx, y - ry, x + rx, y + ry, mix(self.bg, col, (0.55 * tone).min(1.0))),
+            _ => g.ellipse(x - rx, y - ry, x + rx, y + ry, mix(self.back, col, (0.55 * tone).min(1.0))),
         }
     }
 
@@ -626,8 +634,8 @@ impl Banner {
         self.glow(g, x, y, r, 0xfff3c4, 0.7);
         self.oval(g, x, y, r, r, 0xfff3c4, 1.4);
         if self.style == "graphite" || self.style == "hud" {
-            // тень полумесяца — цветом неба на этой высоте, чтобы не было «заплатки»
-            let c = mix(self.bg, self.pal().0, 0.10 * (y / self.h as f64).clamp(0.0, 1.0));
+            // тень полумесяца — цветом неба в этой точке, чтобы не было «заплатки»
+            let c = self.sky_at(x + r * 0.5, y);
             g.ellipse(x - r * 0.45, y - r * 1.05, x + r * 1.45, y + r * 0.85, c);
         }
     }
@@ -643,22 +651,201 @@ impl Banner {
         }
     }
 
+    /// Цвет фона шапки в точке: фон окна, справа проступает небо.
+    fn sky_at(&self, x: f64, y: f64) -> u32 {
+        let (top, bot, amax, x0) = self.sky;
+        let (w, h) = (self.w as f64, self.h as f64);
+        let tint = if self.style == "terminal" { 0.0 } else { 0.10 * (y / h).clamp(0.0, 1.0) };
+        let base = mix(self.bg, self.pal().0, tint);
+        if amax <= 0.0 || x <= x0 {
+            return base;
+        }
+        let a = (((x - x0) / (w - x0)).clamp(0.0, 1.0)).powf(0.8) * amax;
+        mix(base, mix(top, bot, (y / h).clamp(0.0, 1.0)), a)
+    }
+
+    /// Небо по сезону и времени суток (по часам компьютера).
+    fn choose_sky(&mut self) {
+        let hour = unsafe {
+            let mut st: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
+            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+            st.wHour as u32
+        };
+        // для снимков-превью время суток можно задать: NM_PHASE=0/1/2
+        let forced = std::env::var("NM_PHASE").ok().and_then(|v| v.parse::<u8>().ok());
+        let winter = matches!(self.key, "ny" | "winter");
+        // зимой темнеет раньше
+        let (dawn, day, dusk, night) = if winter { (7, 9, 16, 18) } else { (5, 7, 19, 21) };
+        self.phase = if hour >= day && hour < dusk { 0 } else if (hour >= dawn && hour < day) || (hour >= dusk && hour < night) { 1 } else { 2 };
+        if let Some(p) = forced {
+            self.phase = p.min(2);
+        }
+        let (top, bot) = match (self.phase, self.key) {
+            (0, "ny" | "winter") => (0x8fb8e0, 0xe6f0fa),
+            (0, "autumn") => (0x7fa6c9, 0xe9d8bd),
+            (0, _) => (0x3f97dc, 0xbfe2ff),
+            (1, _) => (0x3c3a78, 0xff9d6c),
+            _ => (0x0a1230, 0x2b376b),
+        };
+        let amax = match self.style { "terminal" => 0.0, "neon" => 0.35, "hud" => 0.6, _ => 0.8 };
+        self.sky = (top, bot, amax, self.w as f64 * 0.42);
+        self.back = mix(self.sky_at(self.w as f64, self.h as f64 * 0.8), self.bg, 0.15);
+    }
+
+    /// Звёзды в небе справа.
+    fn stars(&mut self, g: &G, n: usize) {
+        let (w, h) = (self.w as f64, self.h as f64);
+        for _ in 0..n {
+            let x = self.rand(w * 0.5, w - self.s(4.0));
+            let y = self.rand(h * 0.08, h * 0.6);
+            let r = self.rand(0.5, 1.3) * self.sc;
+            let a = self.rand(0.35, 0.95);
+            g.ellipse(x - r, y - r, x + r, y + r, alpha(0xffffff, a));
+        }
+    }
+
+    /// Солнце с лучами (днём) или низкое оранжевое (на закате).
+    fn sun(&self, g: &G, x: f64, y: f64, r: f64) {
+        let col = if self.phase == 1 { 0xff8a50 } else if matches!(self.key, "ny" | "winter") { 0xfff1b8 } else { 0xffc928 };
+        self.glow(g, x, y, r * 1.3, col, 1.0);
+        if self.phase == 0 && self.style != "terminal" {
+            for k in 0..12 {
+                let a = PI * k as f64 / 6.0 + 0.13;
+                let (r0, r1) = (r * 1.35, r * if k % 2 == 0 { 1.9 } else { 1.65 });
+                g.lines(&[(x + r0 * a.cos(), y + r0 * a.sin()), (x + r1 * a.cos(), y + r1 * a.sin())], alpha(col, 0.75), 1.4 * self.sc);
+            }
+        }
+        self.oval(g, x, y, r, r, col, 1.6);
+        if self.style == "graphite" || self.style == "hud" {
+            self.oval(g, x - r * 0.3, y - r * 0.3, r * 0.4, r * 0.4, 0xffffff, 0.3);
+        }
+    }
+
+    /// Солнце или луна со звёздами — по времени суток.
+    fn sky_light(&mut self, g: &G, x: f64, y: f64, r: f64) {
+        match self.phase {
+            0 => self.sun(g, x, y, r),
+            1 if !matches!(self.key, "ny" | "winter") => self.sun(g, x, self.h as f64 * 0.72, r * 1.15),
+            _ => {
+                self.stars(g, 26);
+                self.moon(g, x, y, r * 0.75);
+            }
+        }
+    }
+
+    /// Птицы «галочками».
+    fn birds(&self, g: &G, x: f64, y: f64, sz: f64, n: usize) {
+        let col = if self.phase == 2 { 0xb0bec5 } else { 0x37474f };
+        for k in 0..n {
+            let (bx, by) = (x + k as f64 * sz * 2.6, y + ((k as f64 * 1.7).sin()) * sz * 0.9 + (k % 2) as f64 * sz * 0.6);
+            g.lines(&[(bx - sz, by - sz * 0.45), (bx - sz * 0.35, by - sz * 0.05), (bx, by + sz * 0.2), (bx + sz * 0.35, by - sz * 0.05), (bx + sz, by - sz * 0.45)],
+                    alpha(mix(self.back, col, 0.85), 0.95), 1.2 * self.sc);
+        }
+    }
+
+    /// Бабочка.
+    fn butterfly(&self, g: &G, x: f64, y: f64, sz: f64, col: u32) {
+        self.oval(g, x - sz * 0.55, y - sz * 0.3, sz * 0.55, sz * 0.45, col, 1.2);
+        self.oval(g, x + sz * 0.55, y - sz * 0.3, sz * 0.55, sz * 0.45, col, 1.2);
+        self.oval(g, x - sz * 0.4, y + sz * 0.35, sz * 0.35, sz * 0.3, col, 1.0);
+        self.oval(g, x + sz * 0.4, y + sz * 0.35, sz * 0.35, sz * 0.3, col, 1.0);
+        g.lines(&[(x, y - sz * 0.6), (x, y + sz * 0.6)], alpha(0x3e2723, 0.9), 1.2 * self.sc);
+    }
+
+    /// Деревянный забор (со снегом на столбиках).
+    fn fence(&self, g: &G, x0: f64, x1: f64, base: f64, hh: f64, snow: bool) {
+        let wood = 0x8d6e63;
+        let step = hh * 0.55;
+        let mut x = x0;
+        while x <= x1 {
+            self.shape_t(g, &[(x - hh * 0.1, base), (x + hh * 0.1, base), (x + hh * 0.1, base - hh), (x, base - hh * 1.15), (x - hh * 0.1, base - hh)], wood, 0.9);
+            if snow {
+                self.oval(g, x, base - hh * 1.12, hh * 0.16, hh * 0.08, 0xffffff, 1.0);
+            }
+            x += step;
+        }
+        for k in [0.35, 0.75] {
+            let y = base - hh * k;
+            self.shape_t(g, &[(x0 - hh * 0.15, y - hh * 0.05), (x1 + hh * 0.15, y - hh * 0.05), (x1 + hh * 0.15, y + hh * 0.05), (x0 - hh * 0.15, y + hh * 0.05)], 0x795548, 0.9);
+        }
+    }
+
+    /// Фонарь; светится в сумерках и ночью.
+    fn lamp(&self, g: &G, x: f64, base: f64, hh: f64) {
+        let pole = 0x455a64;
+        self.shape_t(g, &[(x - hh * 0.03, base), (x + hh * 0.03, base), (x + hh * 0.03, base - hh), (x - hh * 0.03, base - hh)], pole, 1.0);
+        self.shape_t(g, &[(x - hh * 0.11, base - hh), (x + hh * 0.11, base - hh), (x + hh * 0.07, base - hh * 1.14), (x - hh * 0.07, base - hh * 1.14)], 0x263238, 1.0);
+        let lit = self.phase > 0;
+        let c = if lit { 0xffd27a } else { 0xcfd8dc };
+        if lit {
+            self.glow(g, x, base - hh * 0.95, hh * 0.22, c, 1.0);
+            g.polygon(&[(x - hh * 0.06, base - hh * 0.92), (x + hh * 0.06, base - hh * 0.92), (x + hh * 0.35, base), (x - hh * 0.35, base)], alpha(c, 0.08));
+        }
+        self.oval(g, x, base - hh * 0.95, hh * 0.07, hh * 0.06, c, 1.5);
+    }
+
+    /// Дым из трубы.
+    fn smoke(&self, g: &G, x: f64, y: f64, sz: f64) {
+        for k in 0..5 {
+            let kk = k as f64;
+            let r = sz * (0.5 + kk * 0.25);
+            g.ellipse(x + kk * sz * 0.7 - r, y - kk * sz * 1.1 - r, x + kk * sz * 0.7 + r, y - kk * sz * 1.1 + r, alpha(0xcfd8dc, 0.32 - kk * 0.05));
+        }
+    }
+
+    /// Стог сена.
+    fn haystack(&self, g: &G, x: f64, base: f64, r: f64) {
+        self.oval(g, x, base - r * 0.55, r, r * 0.7, 0xd4a64a, 1.1);
+        self.oval(g, x - r * 0.2, base - r * 0.8, r * 0.55, r * 0.4, 0xe8c26a, 0.9);
+        for k in 0..6 {
+            let xx = x - r * 0.75 + k as f64 * r * 0.3;
+            g.lines(&[(xx, base - r * 0.1), (xx + r * 0.12, base - r * 0.9)], alpha(0xa1772e, 0.6), 1.0 * self.sc);
+        }
+    }
+
+    /// Куст.
+    fn bush(&self, g: &G, x: f64, base: f64, r: f64, col: u32) {
+        for (dx, dy, k, t) in [(-0.6, 0.0, 0.6, 0.8), (0.6, 0.0, 0.65, 0.8), (0.0, -0.3, 0.75, 1.0)] {
+            self.oval(g, x + dx * r, base - r * 0.45 + dy * r, k * r, k * r * 0.8, col, t);
+        }
+    }
+
+    /// Гирлянда: провод дугой и лампочки.
+    fn garland(&self, g: &G, x0: f64, x1: f64, y: f64, sag: f64) {
+        let n = 16;
+        let pts: Vec<(f64, f64)> = (0..=n).map(|k| {
+            let t = k as f64 / n as f64;
+            (x0 + (x1 - x0) * t, y + sag * (1.0 - (2.0 * t - 1.0).powi(2)))
+        }).collect();
+        g.lines(&pts, alpha(0x263238, 0.8), 1.0 * self.sc);
+        for (k, (x, yy)) in pts.iter().enumerate().skip(1).step_by(2) {
+            let c = BULBS[k % BULBS.len()];
+            self.glow(g, *x, *yy + self.s(2.5), self.s(2.0), c, 0.7);
+            self.oval(g, *x, *yy + self.s(2.5), self.s(1.8), self.s(2.4), c, 1.6);
+        }
+    }
+
     fn build_styled(&mut self, dc: HDC) {
         unsafe {
             let mem = CreateCompatibleDC(dc);
             self.scene = CreateCompatibleBitmap(dc, self.w, self.h);
             let old = SelectObject(mem, self.scene);
             let (w, h) = (self.w as f64, self.h as f64);
-            let s = |v: f64| v * self.sc;
+            let scv = self.sc;
+            let s = move |v: f64| v * scv;
             let (c1, c2, c3, _) = self.pal();
             let g = G::new(mem);
-            // фон — как у окна, книзу чуть тонируется цветом сезона
-            for i in 0..12 {
-                let t = i as f64 / 11.0;
-                let tint = if self.style == "terminal" { 0.0 } else { 0.10 * t };
-                let y0 = h * i as f64 / 12.0;
-                g.polygon(&[(0.0, y0), (w, y0), (w, y0 + h / 12.0 + 1.0), (0.0, y0 + h / 12.0 + 1.0)], mix(self.bg, c1, tint));
+            self.choose_sky();
+            // фон — как у окна, книзу чуть тонируется цветом сезона; справа проступает небо
+            let (cols, rows) = (40, 12);
+            for i in 0..rows {
+                for j in 0..cols {
+                    let (x0, y0) = (w * j as f64 / cols as f64, h * i as f64 / rows as f64);
+                    let (x1, y1) = (x0 + w / cols as f64 + 1.0, y0 + h / rows as f64 + 1.0);
+                    g.polygon(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1)], self.sky_at((x0 + x1) / 2.0, (y0 + y1) / 2.0));
+                }
             }
+            let _ = c1;
             if self.style == "hud" {
                 // косая штриховка справа
                 let mut x = w * 0.55;
@@ -674,13 +861,16 @@ impl Banner {
             }
             let base = h - s(4.0);
             // сцена справа — подробные объекты в манере интерфейса
-            let (sun, moonc) = (0xffc107u32, 0xfff3c4u32);
-            let _ = moonc;
+            let night = self.phase == 2;
             match self.key {
                 "ny" => {
-                    self.moon(&g, w - s(230.0), h * 0.36, s(8.0));
+                    self.sky_light(&g, w - s(250.0), h * 0.34, s(10.0));
                     // сугробы
-                    self.oval(&g, w - s(90.0), base + s(6.0), s(110.0), s(12.0), 0xeaf2ff, 0.55);
+                    self.oval(&g, w - s(120.0), base + s(6.0), s(170.0), s(12.0), 0xeaf2ff, 0.55);
+                    self.house(&g, w - s(330.0), base, s(30.0), true);
+                    self.smoke(&g, w - s(323.0), base - s(36.0), s(2.6));
+                    self.lamp(&g, w - s(290.0), base, s(34.0));
+                    self.fence(&g, w - s(275.0), w - s(215.0), base, s(9.0), true);
                     self.spruce(&g, w - s(132.0), base, s(34.0), c1, 0.6, Some((c2, c3, 0x42a5f5)));
                     self.spruce(&g, w - s(46.0), base, s(46.0), c1, 0.6, Some((c2, c3, 0x42a5f5)));
                     self.spruce(&g, w - s(92.0), base, s(30.0), c1, 0.6, Some((c3, c2, 0xab47bc)));
@@ -693,24 +883,48 @@ impl Banner {
                         (sx + rr * a.cos(), sy + rr * a.sin())
                     }).collect();
                     self.shape_t(&g, &star, c3, 1.5);
-                    // подарки под ёлкой и снеговик
+                    // подарки под ёлкой, снеговик, гирлянда через всю сцену
                     self.gifts(&g, w - s(46.0), base, s(6.0), [c2, 0x42a5f5, 0xab47bc]);
-                    self.snowman(&g, w - s(172.0), base, s(30.0));
+                    self.gifts(&g, w - s(118.0), base, s(4.5), [0xffd54f, c2, 0x66bb6a]);
+                    self.snowman(&g, w - s(180.0), base, s(30.0));
+                    self.garland(&g, w * 0.5, w - s(8.0), s(4.0), s(9.0));
                 }
                 "winter" => {
-                    self.moon(&g, w - s(250.0), h * 0.34, s(8.0));
-                    self.oval(&g, w - s(120.0), base + s(8.0), s(140.0), s(14.0), 0xeaf2ff, 0.6);
+                    self.sky_light(&g, w - s(270.0), h * 0.32, s(10.0));
+                    if !night {
+                        self.cloud(&g, w - s(190.0), h * 0.26, s(7.0), 0xffffff);
+                    }
+                    self.oval(&g, w - s(140.0), base + s(8.0), s(190.0), s(14.0), 0xeaf2ff, 0.6);
                     self.house(&g, w - s(170.0), base, s(30.0), true);
+                    self.smoke(&g, w - s(163.0), base - s(36.0), s(2.6));
+                    self.lamp(&g, w - s(132.0), base, s(32.0));
+                    self.fence(&g, w - s(330.0), w - s(250.0), base, s(9.0), true);
+                    // снегири на заборе
+                    for x in [w - s(312.0), w - s(285.0)] {
+                        self.oval(&g, x, base - s(11.5), s(2.4), s(2.0), 0xe53935, 1.3);
+                        self.oval(&g, x + s(1.6), base - s(13.4), s(1.5), s(1.4), 0x263238, 1.3);
+                    }
                     self.spruce(&g, w - s(40.0), base, s(44.0), c1, 1.0, None);
                     self.spruce(&g, w - s(84.0), base, s(32.0), c1, 1.0, None);
-                    self.spruce(&g, w - s(118.0), base, s(24.0), c1, 1.0, None);
+                    self.spruce(&g, w - s(108.0), base, s(24.0), c1, 1.0, None);
+                    self.spruce(&g, w - s(225.0), base, s(28.0), c1, 1.0, None);
                     self.snowman(&g, w - s(212.0), base, s(26.0));
                 }
                 "spring" => {
+                    self.sky_light(&g, w - s(70.0), h * 0.32, s(10.0));
+                    if !night {
+                        self.cloud(&g, w - s(240.0), h * 0.28, s(7.0), 0xffffff);
+                        self.cloud(&g, w - s(140.0), h * 0.2, s(5.0), 0xffffff);
+                        self.birds(&g, w - s(330.0), h * 0.3, s(3.0), 3);
+                    }
                     // холм с травой
-                    self.oval(&g, w - s(100.0), base + s(10.0), s(150.0), s(16.0), 0x6aa84f, 0.7);
-                    self.rainbow(&g, w - s(300.0), base + s(4.0), s(40.0));
+                    self.oval(&g, w - s(120.0), base + s(10.0), s(190.0), s(16.0), 0x6aa84f, 0.7);
+                    if self.phase == 0 {
+                        self.rainbow(&g, w - s(300.0), base + s(4.0), s(40.0));
+                    }
+                    self.bush(&g, w - s(255.0), base, s(9.0), 0x7cb342);
                     self.deciduous(&g, w - s(190.0), base, s(40.0), &[0xf8bbd0, 0xf48fb1, 0xfce4ec, 0xffffff]);
+                    self.deciduous(&g, w - s(345.0), base, s(30.0), &[0xfce4ec, 0xffffff, 0xf8bbd0]);
                     for (k, x0) in [w - s(30.0), w - s(56.0), w - s(84.0), w - s(112.0), w - s(140.0)].into_iter().enumerate() {
                         if k % 2 == 0 {
                             self.tulip(&g, x0, base, s(26.0 - 4.0 * (k % 3) as f64), [c2, 0xe53935, 0xffd54f][k % 3]);
@@ -718,32 +932,56 @@ impl Banner {
                             self.daisy(&g, x0, base, s(22.0), 0xffffff, c3);
                         }
                     }
+                    if !night {
+                        self.butterfly(&g, w - s(160.0), base - s(34.0), s(3.5), 0xffb74d);
+                        self.butterfly(&g, w - s(98.0), base - s(40.0), s(3.0), 0x64b5f6);
+                    }
                     // травинки
-                    let mut x = w - s(240.0);
+                    let mut x = w - s(300.0);
                     while x < w {
                         let hh = s(4.0) + s(3.0) * ((x * 0.37).sin().abs());
-                        g.lines(&[(x, base + s(2.0)), (x + s(1.5), base - hh)], alpha(mix(self.bg, 0x7cb342, 0.7), 1.0), 1.0 * self.sc);
+                        g.lines(&[(x, base + s(2.0)), (x + s(1.5), base - hh)], alpha(mix(self.back, 0x7cb342, 0.7), 1.0), 1.0 * self.sc);
                         x += s(5.0);
                     }
                 }
                 "summer" => {
-                    let (sx, sy, r) = (w - s(76.0), h * 0.42, s(12.0));
-                    self.glow(&g, sx, sy, r * 1.2, sun, 1.0);
-                    self.oval(&g, sx, sy, r, r, sun, 1.6);
-                    if self.style == "graphite" || self.style == "hud" {
-                        self.oval(&g, sx - r * 0.3, sy - r * 0.3, r * 0.45, r * 0.45, 0xffffff, 0.35);
+                    self.sky_light(&g, w - s(76.0), h * 0.38, s(12.0));
+                    if !night {
+                        self.cloud(&g, w - s(160.0), h * 0.3, s(9.0), 0xffffff);
+                        self.cloud(&g, w - s(300.0), h * 0.22, s(6.0), 0xffffff);
+                        self.birds(&g, w - s(240.0), h * 0.42, s(3.0), 2);
                     }
-                    self.cloud(&g, w - s(150.0), h * 0.32, s(9.0), 0xffffff);
-                    self.cloud(&g, w - s(30.0), h * 0.62, s(7.0), 0xffffff);
                     // холмы
-                    self.oval(&g, w - s(190.0), base + s(12.0), s(90.0), s(18.0), 0x43a047, 0.6);
+                    self.oval(&g, w - s(230.0), base + s(12.0), s(130.0), s(18.0), 0x43a047, 0.6);
                     self.oval(&g, w - s(60.0), base + s(14.0), s(110.0), s(20.0), 0x66bb6a, 0.7);
+                    self.fence(&g, w - s(350.0), w - s(270.0), base, s(9.0), false);
+                    self.bush(&g, w - s(255.0), base, s(9.0), 0x388e3c);
+                    self.deciduous(&g, w - s(30.0), base, s(44.0), &[0x2e7d32, 0x43a047, 0x66bb6a]);
                     self.sunflower(&g, w - s(200.0), base, s(40.0));
                     self.sunflower(&g, w - s(222.0), base, s(30.0));
                     self.sunflower(&g, w - s(130.0), base, s(26.0));
+                    if night {
+                        // светлячки
+                        for k in 0..9 {
+                            let (x, y) = (w - s(300.0) + s(31.0) * k as f64, base - s(10.0) - s(9.0) * ((k as f64 * 1.9).sin().abs()));
+                            self.glow(&g, x, y, s(1.2), 0xd4ff6a, 1.0);
+                            g.ellipse(x - s(0.9), y - s(0.9), x + s(0.9), y + s(0.9), alpha(0xeaff9a, 0.95));
+                        }
+                    } else {
+                        self.butterfly(&g, w - s(165.0), base - s(30.0), s(3.5), 0xff8a65);
+                        self.butterfly(&g, w - s(300.0), base - s(24.0), s(3.0), 0xba68c8);
+                    }
                 }
                 _ => {
-                    self.oval(&g, w - s(110.0), base + s(8.0), s(150.0), s(13.0), 0x8d5524, 0.6);
+                    self.sky_light(&g, w - s(260.0), h * 0.34, s(10.0));
+                    if !night {
+                        self.cloud(&g, w - s(150.0), h * 0.24, s(8.0), 0xeceff1);
+                        // птицы улетают на юг
+                        self.birds(&g, w - s(330.0), h * 0.28, s(2.6), 5);
+                    }
+                    self.oval(&g, w - s(140.0), base + s(8.0), s(200.0), s(13.0), 0x8d5524, 0.6);
+                    self.fence(&g, w - s(345.0), w - s(285.0), base, s(9.0), false);
+                    self.haystack(&g, w - s(240.0), base, s(14.0));
                     self.deciduous(&g, w - s(48.0), base, s(46.0), &[0xe65100, 0xff8f00, 0xffca28, 0xd84315]);
                     self.deciduous(&g, w - s(120.0), base, s(36.0), &[0xffb300, 0xf57c00, 0xc62828]);
                     self.pumpkin(&g, w - s(165.0), base, s(7.0));
@@ -752,8 +990,8 @@ impl Banner {
                     self.mushroom(&g, w - s(74.0), base, s(8.0));
                     self.mushroom(&g, w - s(205.0), base, s(10.0));
                     // опавшие листья у корней
-                    for k in 0..14 {
-                        let x = w - s(150.0) + s(9.0) * k as f64;
+                    for k in 0..22 {
+                        let x = w - s(210.0) + s(9.0) * k as f64;
                         let c = [0xe65100, 0xffb300, 0xd84315][k % 3];
                         self.oval(&g, x, base - s(1.0) - s(1.5) * (k % 2) as f64, s(3.0), s(1.4), c, 0.9);
                     }
@@ -930,6 +1168,55 @@ impl Drop for Banner {
         }
         if !self.tfont.is_null() {
             unsafe { DeleteObject(self.tfont) };
+        }
+    }
+}
+
+/// Снимки шапки для проверки: `NetMeter.exe --banner-shot <папка>` (после запуска GDI+).
+pub fn shots(dir: &str) {
+    unsafe {
+        let sc = 1.5;
+        let (w, h) = ((900.0 * sc) as i32, (56.0 * sc) as i32);
+        for (st, bg) in [("graphite", 0x1b1f25u32), ("neon", 0x0d0614), ("hud", 0x101317), ("graphite", 0xf4f4f6)] {
+            crate::style::set(st);
+            for key in ["ny", "winter", "spring", "summer", "autumn"] {
+                for ph in 0..3 {
+                    std::env::set_var("NM_PHASE", ph.to_string());
+                    let sdc = GetDC(std::ptr::null_mut());
+                    let mem = CreateCompatibleDC(sdc);
+                    let bmp = CreateCompatibleBitmap(sdc, w, h);
+                    let old = SelectObject(mem, bmp);
+                    let mut b = Banner::new(key, w, h, sc).styled(st, bg);
+                    b.draw(mem);
+                    let mut bi: BITMAPINFO = std::mem::zeroed();
+                    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    bi.bmiHeader.biWidth = w;
+                    bi.bmiHeader.biHeight = h;
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    let mut px = vec![0u8; (w * h * 4) as usize];
+                    SelectObject(mem, old);
+                    GetDIBits(mem, bmp, 0, h as u32, px.as_mut_ptr() as *mut _, &mut bi, DIB_RGB_COLORS);
+                    let mut f = Vec::new();
+                    let size = 54 + px.len() as u32;
+                    f.extend(b"BM");
+                    f.extend(size.to_le_bytes());
+                    f.extend([0u8; 4]);
+                    f.extend(54u32.to_le_bytes());
+                    f.extend(40u32.to_le_bytes());
+                    f.extend(w.to_le_bytes());
+                    f.extend(h.to_le_bytes());
+                    f.extend(1u16.to_le_bytes());
+                    f.extend(32u16.to_le_bytes());
+                    f.extend([0u8; 24]);
+                    f.extend(&px);
+                    let light = if bg > 0x808080 { "-light" } else { "" };
+                    let _ = std::fs::write(format!("{dir}\\{st}{light}-{key}-{ph}.bmp"), f);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                    ReleaseDC(std::ptr::null_mut(), sdc);
+                }
+            }
         }
     }
 }
