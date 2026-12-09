@@ -99,10 +99,10 @@ fn set_dl(key: &'static str, f: impl FnOnce(&mut Dl)) {
 /// Последний коммит репозитория: по нему файл берётся «как есть сейчас», а не из кэша GitHub,
 /// который после загрузки новой версии ещё несколько минут отдаёт старый файл.
 fn head_sha() -> Option<String> {
-    // GitHub без входа даёт 60 запросов в час — помним ответ полторы минуты на все программы
+    // GitHub без входа даёт 60 запросов в час — помним ответ 5 минут на все программы
     static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
     if let Some((t, sha)) = LAST.lock().unwrap().as_ref() {
-        if t.elapsed().as_secs() < 90 {
+        if t.elapsed().as_secs() < 300 {
             return Some(sha.clone());
         }
     }

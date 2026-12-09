@@ -173,7 +173,9 @@ fn check(st: Upd) {
         g.error.clear();
     }
     std::thread::spawn(move || {
-        let r = http_get(API, |_| {}).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
+        // GitHub API без входа — 60 запросов в час на адрес; кончились (403) — узнаём версию со страницы релизов
+        let r = http_get(API, |_| {}).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
+            .or_else(|e| latest_from_page().ok_or(e));
         let mut g = st.lock().unwrap();
         g.checking = false;
         match r {
@@ -199,6 +201,21 @@ fn check(st: Upd) {
             }
         }
     });
+}
+
+/// Последний релиз без GitHub API: страница /releases/latest переадресует на /releases/tag/vX.
+/// Возвращает ответ в том же виде, что и API (tag_name, assets[].browser_download_url).
+fn latest_from_page() -> Option<Value> {
+    let b = http_get("https://github.com/lompii/NetMeter/releases/latest", |_| {}).ok()?;
+    let page = String::from_utf8_lossy(&b);
+    let i = page.find("/lompii/NetMeter/releases/tag/v")? + "/lompii/NetMeter/releases/tag/v".len();
+    let ver: String = page[i..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    let ver = ver.trim_end_matches('.').to_string();
+    if ver.is_empty() {
+        return None;
+    }
+    let url = format!("https://github.com/lompii/NetMeter/releases/download/v{ver}/NetMeterSetup-{ver}.exe");
+    Some(serde_json::json!({ "tag_name": format!("v{ver}"), "assets": [{ "browser_download_url": url }], "body": "" }))
 }
 
 /// Скачать установщик и запустить его в режиме обновления. NetMeter закроет сам установщик.
