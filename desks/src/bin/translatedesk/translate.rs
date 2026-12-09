@@ -2,22 +2,77 @@
 
 use desk::common::{http, json_of, urlenc};
 
+/// До какого времени Google просил подождать (ответ 429 «слишком много запросов»).
+static COOL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+const BUSY: &str = "Google просит немного подождать (слишком много переводов подряд) — переведу через минуту";
+
 /// Перевести `text` на язык `to` (ru, en, …). Возвращает (перевод, язык оригинала).
+/// Два адреса Google с разными лимитами: если первый ответил «подожди» (429), пробуем второй;
+/// если оба — минуту не дёргаем сервис вовсе, чтобы лимит быстрее сбросился.
 pub fn translate(text: &str, to: &str) -> Result<(String, String), String> {
+    if COOL.lock().unwrap().map_or(false, |t| std::time::Instant::now() < t) {
+        return Err(BUSY.into());
+    }
+    let mut limited = false;
+    match gtx(text, to) {
+        Ok(r) => return Ok(r),
+        Err(429) => limited = true,
+        Err(_) => {}
+    }
+    match dict(text, to) {
+        Ok(r) => Ok(r),
+        Err(code) => {
+            if limited || code == 429 {
+                *COOL.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                Err(BUSY.into())
+            } else if code == 0 {
+                Err("нет связи с сервисом перевода".into())
+            } else {
+                Err(format!("сервис перевода ответил {code}"))
+            }
+        }
+    }
+}
+
+/// translate.googleapis.com (как в браузере). Ошибка — код ответа (0 — нет связи).
+fn gtx(text: &str, to: &str) -> Result<(String, String), u16> {
     let body = format!("q={}", urlenc(text));
     let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={to}&dt=t");
-    let r = http("POST", &url, &["Content-Type: application/x-www-form-urlencoded;charset=UTF-8".into()], body.as_bytes(), |_| {})?;
+    let r = http("POST", &url, &["Content-Type: application/x-www-form-urlencoded;charset=UTF-8".into()], body.as_bytes(), |_| {})
+        .map_err(|_| 0u16)?;
     if r.status != 200 {
-        return Err(format!("сервис перевода ответил {}", r.status));
+        return Err(r.status as u16);
     }
     let v = json_of(&r.body);
     let mut out = String::new();
-    for part in v[0].as_array().ok_or("непонятный ответ сервиса перевода")? {
+    for part in v[0].as_array().ok_or(1u16)? {
         if let Some(s) = part[0].as_str() {
             out.push_str(s);
         }
     }
     Ok((out, v[2].as_str().unwrap_or("").to_string()))
+}
+
+/// Запасной адрес Google (тот, что у расширения переводчика в Chrome) — у него свой лимит.
+fn dict(text: &str, to: &str) -> Result<(String, String), u16> {
+    let body = format!("q={}", urlenc(text));
+    let url = format!("https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={to}");
+    let r = http("POST", &url, &["Content-Type: application/x-www-form-urlencoded;charset=UTF-8".into()], body.as_bytes(), |_| {})
+        .map_err(|_| 0u16)?;
+    if r.status != 200 {
+        return Err(r.status as u16);
+    }
+    let v = json_of(&r.body);
+    // [["перевод","en"]] или ["перевод"]
+    let first = &v[0];
+    if let Some(t) = first.as_str() {
+        return Ok((t.to_string(), String::new()));
+    }
+    match (first[0].as_str(), first[1].as_str()) {
+        (Some(t), lang) => Ok((t.to_string(), lang.unwrap_or("").to_string())),
+        _ => Err(1),
+    }
 }
 
 /// Языки перевода: (код, название).
@@ -125,23 +180,49 @@ fn translate_bodies(lines: &[String], to: &str) -> Result<Vec<String>, String> {
         v
     };
     let mut err = None;
-    for chunk in todo.chunks(8) {
-        let hs: Vec<_> = chunk.iter().map(|l| {
-            let (l, to) = (l.clone(), to.to_string());
-            std::thread::spawn(move || (translate(&l, &to), l))
-        }).collect();
-        for h in hs {
-            let Ok((r, l)) = h.join() else { continue };
-            match r {
-                Ok((dst, _)) => {
-                    let mut c = CACHE.lock().unwrap();
-                    let m = c.get_or_insert_with(HashMap::new);
-                    if m.len() > 2000 {
-                        m.clear();
+    // одним запросом на каждую письменность (а не запросом на строку) — иначе Google быстро
+    // упирается в лимит и отвечает 429; строки разделены переводом строки и так же возвращаются
+    let mut groups: Vec<(u8, Vec<String>)> = Vec::new();
+    for l in todo {
+        let sc = script(&l);
+        match groups.iter_mut().find(|g| g.0 == sc && g.1.len() < 30) {
+            Some(g) => g.1.push(l),
+            None => groups.push((sc, vec![l])),
+        }
+    }
+    let save = |src: &str, dst: String| {
+        let mut c = CACHE.lock().unwrap();
+        let m = c.get_or_insert_with(HashMap::new);
+        if m.len() > 2000 {
+            m.clear();
+        }
+        m.insert((to.to_string(), src.to_string()), dst);
+    };
+    for (_, g) in groups {
+        match translate(&g.join("\n"), to) {
+            Ok((dst, _)) => {
+                let parts: Vec<&str> = dst.split('\n').collect();
+                if parts.len() == g.len() {
+                    for (src, t) in g.iter().zip(parts) {
+                        save(src, t.trim().to_string());
                     }
-                    m.insert((to.to_string(), l), dst);
+                } else {
+                    // строки склеились или разбились иначе — переводим по одной, без спешки
+                    for src in &g {
+                        match translate(src, to) {
+                            Ok((t, _)) => save(src, t),
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                    }
                 }
-                Err(e) => err = Some(e),
+            }
+            Err(e) => {
+                err = Some(e);
+                break;
             }
         }
     }
