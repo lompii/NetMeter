@@ -99,11 +99,22 @@ fn set_dl(key: &'static str, f: impl FnOnce(&mut Dl)) {
 /// Последний коммит репозитория: по нему файл берётся «как есть сейчас», а не из кэша GitHub,
 /// который после загрузки новой версии ещё несколько минут отдаёт старый файл.
 fn head_sha() -> Option<String> {
+    // GitHub без входа даёт 60 запросов в час — помним ответ полторы минуты на все программы
+    static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    if let Some((t, sha)) = LAST.lock().unwrap().as_ref() {
+        if t.elapsed().as_secs() < 90 {
+            return Some(sha.clone());
+        }
+    }
     let b = crate::net::https_get("api.github.com", "/repos/lompii/NetMeter/commits/main")?;
     let t = String::from_utf8_lossy(&b);
     let i = t.find("\"sha\":\"")? + 7;
     let sha: String = t[i..].chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-    (sha.len() == 40).then_some(sha)
+    if sha.len() != 40 {
+        return None;
+    }
+    *LAST.lock().unwrap() = Some((Instant::now(), sha.clone()));
+    Some(sha)
 }
 
 fn bust() -> u64 {
@@ -302,8 +313,11 @@ pub fn latest(e: &'static Extra, every: u64) -> Option<(u32, u32, u32)> {
         l.busy = true;
         l.at = Some(Instant::now());
         std::thread::spawn(move || {
-            let v = crate::net::https_get("raw.githubusercontent.com", &format!("/lompii/NetMeter/main/extras/{}.version?t={}", e.name, bust()))
+            // версия — из последнего коммита (файлы по ссылке на main GitHub кэширует до 5 минут)
+            let by_sha = head_sha().and_then(|sha| crate::net::https_get("raw.githubusercontent.com", &format!("/lompii/NetMeter/{sha}/extras/{}.version", e.name)))
                 .and_then(|b| parse_ver(&String::from_utf8_lossy(&b)));
+            let v = by_sha.or_else(|| crate::net::https_get("raw.githubusercontent.com", &format!("/lompii/NetMeter/main/extras/{}.version?t={}", e.name, bust()))
+                .and_then(|b| parse_ver(&String::from_utf8_lossy(&b))));
             let mut g = LATEST.lock().unwrap();
             if let Some(l) = g.as_mut().and_then(|m| m.get_mut(e.key)) {
                 if v.is_some() {
