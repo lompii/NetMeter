@@ -51,6 +51,7 @@ struct Form {
     ui: Option<UiFn>,
     edits: HashMap<u32, HWND>,
     fonts: Fonts,
+    gen: usize,
     hits: Vec<RECT>,
     width: i32,
     height: i32,
@@ -151,7 +152,7 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         set_icon(hwnd, PAL.with(|p| p.get().3));
         let fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
         FORMS.with(|m| m.borrow_mut().insert(hwnd as isize, Form {
-            ui: Some(ui), edits: HashMap::new(), fonts, hits: Vec::new(), width: cw, height: 0,
+            ui: Some(ui), edits: HashMap::new(), fonts, gen: crate::style::GEN.load(std::sync::atomic::Ordering::Relaxed), hits: Vec::new(), width: cw, height: 0,
         }));
         // первый проход — узнаём высоту, ставим окно по центру (на треть сверху)
         run(hwnd, None, None);
@@ -183,6 +184,21 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         return;
     };
     let keep;
+    // стиль сменили — шрифты окна пересоздаём
+    let gen = crate::style::GEN.load(std::sync::atomic::Ordering::Relaxed);
+    if form.gen != gen {
+        unsafe {
+            DeleteObject(form.fonts.norm);
+            DeleteObject(form.fonts.bold);
+            DeleteObject(form.fonts.big);
+        }
+        form.fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
+        form.gen = gen;
+        // поля ввода держат старый шрифт — отдаём им новый
+        for e in form.edits.values() {
+            unsafe { SendMessageW(*e, WM_SETFONT, form.fonts.norm as usize, 1) };
+        }
+    }
     unsafe {
         let wdc = GetDC(hwnd);
         let height = form.height.max(1);
@@ -392,6 +408,23 @@ impl Ui {
         }
     }
 
+    /// Заливка со скруглением по стилю (не больше половины высоты — «таблетка»).
+    pub fn fill_r(&self, l: i32, t: i32, r: i32, b: i32, col: u32) {
+        let rad = (self.s(crate::style::radius() as f64)).min((b - t) / 2).min((r - l) / 2);
+        if rad <= 1 {
+            return self.fill(l, t, r, b, col);
+        }
+        unsafe {
+            let br = CreateSolidBrush(cref(crate::theme::fix_fill(col)));
+            let ob = SelectObject(self.dc, br);
+            let op = SelectObject(self.dc, GetStockObject(NULL_PEN));
+            RoundRect(self.dc, l, t, r + 1, b + 1, rad * 2, rad * 2);
+            SelectObject(self.dc, op);
+            SelectObject(self.dc, ob);
+            DeleteObject(br);
+        }
+    }
+
     fn measure(&self, t: &str, f: Font) -> (i32, i32) {
         let t = &*crate::i18n::tr(t);
         unsafe {
@@ -513,8 +546,8 @@ impl Ui {
             }
             let (x, y) = self.place(bw, bh);
             let on = sel == Some(i);
-            self.fill(x, y, x + bw, y + bh, if on { crate::style::primary() } else { btn() });
-            self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, o, Font::Norm, if on { ON_ACC } else { FG });
+            self.fill_r(x, y, x + bw, y + bh, if on { crate::style::primary() } else { btn() });
+            self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, o, Font::Norm, if on { crate::style::on_primary() } else { FG });
             if self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh }) {
                 hit = Some(i);
             }
@@ -630,11 +663,7 @@ impl Ui {
                 self.fill(l, y, r, y + h, card());
                 self.fill(l, y + self.s(8.0), l + self.s(3.0), y + h - self.s(8.0), crate::style::accent());
             }
-            let label = match crate::style::get().key {
-                "hud" => crate::i18n::tr(o).to_uppercase(),
-                "terminal" => format!("{} {}", i + 1, crate::i18n::tr(o).to_lowercase()),
-                _ => crate::i18n::tr(o).into_owned(),
-            };
+            let label = crate::style::title(&crate::i18n::tr(o));
             self.draw(l + self.s(14.0), y + (h - th) / 2, &label, if on { Font::Bold } else { Font::Norm }, if on { FG } else { DIM });
             if self.clicked(RECT { left: l, top: y, right: r, bottom: y + h }) {
                 hit = Some(i);
@@ -658,8 +687,8 @@ impl Ui {
         let (tw, th) = self.measure(label, Font::Bold);
         let (bw, bh) = (tw + self.s(24.0), th + self.s(8.0));
         let (x, y) = self.place(bw, bh);
-        self.fill(x, y, x + bw, y + bh, if primary { crate::style::primary() } else { btn() });
-        self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, label, Font::Bold, if primary { ON_ACC } else { FG });
+        self.fill_r(x, y, x + bw, y + bh, if primary { crate::style::primary() } else { btn() });
+        self.draw(x + (bw - tw) / 2, y + (bh - th) / 2, label, Font::Bold, if primary { crate::style::on_primary() } else { FG });
         self.clicked(RECT { left: x, top: y, right: x + bw, bottom: y + bh })
     }
 
@@ -677,7 +706,7 @@ impl Ui {
         let h = th + self.s(10.0);
         let (x, y) = (self.x, self.y);
         self.y += h + self.s(3.0);
-        self.fill(x, y, x + self.width, y + h, if selected { 0x2b3a2e } else { card() });
+        self.fill_r(x, y, x + self.width, y + h, if selected { mix_u32(card(), crate::style::accent(), 0.22) } else { card() });
         self.draw(x + self.s(10.0), y + self.s(5.0), left, Font::Bold, left_col);
         let (rw, _) = self.measure(right, Font::Norm);
         self.draw(x + self.width - self.s(10.0) - rw, y + self.s(5.0), right, Font::Norm, DIM);
@@ -703,13 +732,13 @@ impl Ui {
         let h = th + self.s(14.0);
         let (x, y) = (self.x, self.y);
         self.y += h + self.s(4.0);
-        self.fill(x, y, x + self.width, y + h, card());
+        self.fill_r(x, y, x + self.width, y + h, card());
         let b = self.s(16.0);
         let (bx, by) = (x + self.s(10.0), y + (h - b) / 2);
-        self.fill(bx, by, bx + b, by + b, if *on { crate::style::primary() } else { btn() });
+        self.fill_r(bx, by, bx + b, by + b, if *on { crate::style::primary() } else { btn() });
         if *on {
             let (cw, chh) = self.measure("✓", Font::Bold);
-            self.draw(bx + (b - cw) / 2, by + (b - chh) / 2, "✓", Font::Bold, ON_ACC);
+            self.draw(bx + (b - cw) / 2, by + (b - chh) / 2, "✓", Font::Bold, crate::style::on_primary());
         }
         self.draw(bx + b + self.s(10.0), y + (h - th) / 2, label, Font::Norm, FG);
         let hit = self.clicked(RECT { left: x, top: y, right: x + self.width, bottom: y + h });
@@ -724,8 +753,11 @@ impl Ui {
         let h = self.s(8.0);
         let (x, y) = (self.x, self.y);
         self.y += h;
-        self.fill(x, y, x + self.width, y + h, btn());
-        self.fill(x, y, x + (self.width as f64 * frac.clamp(0.0, 1.0)) as i32, y + h, GOOD);
+        self.fill_r(x, y, x + self.width, y + h, btn());
+        let fw = (self.width as f64 * frac.clamp(0.0, 1.0)) as i32;
+        if fw > 0 {
+            self.fill_r(x, y, x + fw, y + h, crate::style::accent());
+        }
     }
 
     /// Поле ввода. `id` — постоянный номер поля в этом окне; `init` — текст при первом показе.

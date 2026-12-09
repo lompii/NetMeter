@@ -7,10 +7,18 @@ pub mod theme;
 pub mod ui;
 pub mod util;
 
-/// Оформление окон: интерфейс «Графит» из NetMeter.
+/// Оформление окон: стиль из настроек (по умолчанию «Полночь»).
 pub fn init_look() {
-    style::set("graphite");
-    if let Some(t) = style::get().theme.as_ref() {
+    let key = common::cfg_s("look");
+    apply_look(if key.is_empty() { "midnight" } else { &key });
+}
+
+/// Включить стиль сразу во всех окнах программы.
+pub fn apply_look(key: &str) {
+    style::set(key);
+    let s = style::get();
+    theme::set_light(s.light);
+    if let Some(t) = s.theme.as_ref() {
         ui::set_palette(t.bg, t.card, t.btn, 1);
     }
 }

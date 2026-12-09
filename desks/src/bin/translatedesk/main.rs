@@ -513,6 +513,15 @@ fn open_window() {
                     wake(EV_HOTKEYS);
                 }
                 u.gap(12.0);
+                u.section("Оформление");
+                let looks: Vec<&str> = desk::style::STYLES.iter().map(|s| s.label).collect();
+                let cur = desk::style::STYLES.iter().position(|s| s.key == desk::style::get().key);
+                if let Some(i) = u.choice(&looks, cur) {
+                    let key = desk::style::STYLES[i].key;
+                    cfg_set("look", json!(key));
+                    desk::apply_look(key);
+                }
+                u.gap(10.0);
                 u.section("Запуск");
                 let mut v = desk::util::autostart_get();
                 if u.check("Запускать вместе с Windows (в трее)", &mut v) {
