@@ -179,9 +179,14 @@ pub fn show(at: RECT, text: &str, live: bool) {
         hook_on(live);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         if !live {
-            // висит тем дольше, чем длиннее текст (6–30 с)
-            let secs = (6 + text.chars().count() / 25).min(30) as u32;
-            SetTimer(hwnd, 1, secs * 1000, None);
+            // сколько висит — из настроек (0 — пока не закроют); длинный текст — подольше
+            let base = desk::common::cfg_n("popup_secs", 30.0) as u32;
+            if base > 0 {
+                let secs = base + (text.chars().count() / 20) as u32;
+                SetTimer(hwnd, 1, secs * 1000, None);
+            } else {
+                KillTimer(hwnd, 1);
+            }
         }
     }
 }
@@ -205,6 +210,15 @@ pub fn is_live() -> bool {
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_TIMER => {
+            // мышь на плашке — читают: подождать ещё
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut r: RECT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            GetWindowRect(h, &mut r);
+            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                SetTimer(h, 1, 2000, None);
+                return 0;
+            }
             close();
             0
         }

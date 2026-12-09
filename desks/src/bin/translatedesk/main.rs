@@ -460,6 +460,14 @@ fn open_window() {
                         cfg_set("popup_below", json!(i == 1));
                     }
                     u.gap(4.0);
+                    u.text("Плашка висит:", ui::FG);
+                    const SECS: [f64; 4] = [10.0, 30.0, 60.0, 0.0];
+                    let cur = cfg_n("popup_secs", 30.0);
+                    if let Some(i) = u.choice(&["10 секунд", "30 секунд", "1 минуту", "пока не закрою"], SECS.iter().position(|s| *s == cur)) {
+                        cfg_set("popup_secs", json!(SECS[i]));
+                    }
+                    u.text("Пока на плашке мышь, она не исчезает. Клик — скопировать и закрыть, правая кнопка — закрыть.", ui::DIM);
+                    u.gap(4.0);
                 }
                 let mut v = cfg_b("auto_copy", true);
                 if u.check("Сразу копировать перевод в буфер обмена", &mut v) {

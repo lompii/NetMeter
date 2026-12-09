@@ -396,7 +396,11 @@ fn open_window(tab: usize) {
                         if u.button("Удалить", false)
                             && ui::msg(u.hwnd, &format!("Удалить {name}?"), MB_YESNO | MB_ICONQUESTION) == IDYES
                         {
-                            let _ = std::fs::remove_file(&p);
+                            if std::fs::remove_file(&p).is_err() && p.exists() {
+                                ui::msg(u.hwnd, "Не получилось удалить: файл открыт в другой программе — скорее всего, в плеере \
+(«Медиаплеер», «Фотографии»; в Проводнике это видно как Runtime Broker). Закрой плеер и попробуй снова.",
+                                        MB_OK | MB_ICONWARNING);
+                            }
                         }
                     });
                     u.gap(6.0);
