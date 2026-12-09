@@ -285,7 +285,7 @@ pub fn start() {
     let audio = sys || mic;
 
     let mut a: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-nostats".into()];
-    match source_args(fps) {
+    match source_args(fps, queue_ok(&ff)) {
         Ok(v) => a.extend(v),
         Err(e) => {
             set_err(e);
@@ -293,7 +293,10 @@ pub fn start() {
         }
     }
     if audio {
-        a.extend(["-thread_queue_size", "2048", "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"].map(String::from));
+        if queue_ok(&ff) {
+            a.extend(["-thread_queue_size", "2048"].map(String::from));
+        }
+        a.extend(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"].map(String::from));
     }
     let mut vf = String::new();
     if w > 0 {
@@ -340,6 +343,7 @@ pub fn start() {
         s.error.clear();
     }
     // сторож: удаляет старые куски и замечает, если ffmpeg упал
+    let started = Instant::now();
     std::thread::spawn(move || {
         while run.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(2));
@@ -355,10 +359,26 @@ pub fn start() {
             }
             let dead = REC.lock().unwrap().as_mut().map_or(false, |r| matches!(r.child.try_wait(), Ok(Some(_))));
             if dead && run.load(Ordering::Relaxed) {
-                let tail = std::fs::read_to_string(base_dir().join("ffmpeg.log")).unwrap_or_default();
-                let last = tail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
-                stop();
-                set_err(format!("Запись остановилась. {last}"));
+                let log = std::fs::read_to_string(base_dir().join("ffmpeg.log")).unwrap_or_default();
+                let _ = std::fs::write(base_dir().join("ffmpeg-error.log"), &log);
+                // упал сразу после запуска — скорее всего, не подошёл способ захвата: пробуем другой
+                if started.elapsed() < Duration::from_secs(8) && !ALT_CAPTURE.swap(true, Ordering::Relaxed) {
+                    // записывать ещё нечего — запись просто начнём заново, без сохранения пустого файла
+                    let recording = VIDEO.lock().unwrap().take().is_some();
+                    *PROTECT.lock().unwrap() = None;
+                    stop();
+                    start();
+                    if status().running {
+                        if recording {
+                            record_start();
+                        }
+                        break;
+                    }
+                } else {
+                    stop();
+                }
+                ALT_CAPTURE.store(false, Ordering::Relaxed);
+                set_err(format!("Запись остановилась: {}", ffmpeg_reason(&log)));
                 crate::wake(crate::EV_ERROR);
                 break;
             }
@@ -366,16 +386,55 @@ pub fn start() {
     });
 }
 
+/// Понятная причина из журнала FFmpeg: первая строка с ошибкой, а не общее «Error opening input files».
+fn ffmpeg_reason(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let generic = |l: &str| l.starts_with("Error opening input file") || l.starts_with("Error opening output file")
+        || l.starts_with("Conversion failed");
+    let pick = lines.iter().find(|l| !generic(l) && (l.contains("rror") || l.contains("ailed") || l.contains("annot") || l.contains("nvalid")))
+        .or_else(|| lines.iter().rev().find(|l| !generic(l)))
+        .or(lines.last());
+    let mut t = pick.map(|l| l.to_string()).unwrap_or_else(|| "FFmpeg закрылся без объяснений".into());
+    if lines.iter().any(|l| l.contains("gdigrab")) && log.contains("nvalid argument") {
+        t.push_str(" — захват GDI не сработал, выбери «DXGI» в «Записи»");
+    }
+    t.push_str(" (подробно: ffmpeg-error.log)");
+    t
+}
+
 /// Что записывать: 0 — весь экран (все мониторы), 1 — один монитор, 2 — одно окно.
 /// Окно через DXGI берётся вырезкой из его монитора — так пишутся и игры, которые
 /// обычный захват показывает чёрными.
-fn source_args(fps: i32) -> Result<Vec<String>, String> {
-    let dxgi = cfg_n("capture", 0.0) as i32 == 1;
+/// Можно ли задавать очередь входа (-thread_queue_size): в FFmpeg 9 это стало настройкой
+/// только для выхода, и с ней FFmpeg 9 вообще не запускается («Invalid argument»).
+fn queue_ok(ff: &Path) -> bool {
+    static CACHE: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
+    if let Some((p, ok)) = CACHE.lock().unwrap().as_ref() {
+        if p == ff {
+            return *ok;
+        }
+    }
+    let out = ffmpeg_cmd(ff).arg("-version").stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let first = out.ok().map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string()).unwrap_or_default();
+    // «ffmpeg version 7.1.1-…» / «ffmpeg version n8.0-…»; сборки из git («N-12345-…») — новые
+    let ver = first.split_whitespace().nth(2).unwrap_or("");
+    let major: Option<u32> = ver.trim_start_matches('n').split(|c: char| !c.is_ascii_digit()).next().and_then(|d| d.parse().ok());
+    let ok = matches!(major, Some(m) if m < 9);
+    *CACHE.lock().unwrap() = Some((ff.to_path_buf(), ok));
+    ok
+}
+
+/// Запасной способ захвата: если выбранный (GDI или DXGI) не запустился, пробуем другой.
+static ALT_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+fn source_args(fps: i32, queue: bool) -> Result<Vec<String>, String> {
+    let dxgi = (cfg_n("capture", 0.0) as i32 == 1) != ALT_CAPTURE.load(Ordering::Relaxed);
     let mons = desk::common::monitors();
     let src = cfg_n("src", 0.0) as i32;
     let even = |v: i32| v & !1;
     let gdi = |extra: Vec<String>, input: String| {
-        let mut v: Vec<String> = ["-thread_queue_size", "512", "-f", "gdigrab", "-draw_mouse", "1"].map(String::from).to_vec();
+        let mut v: Vec<String> = if queue { vec!["-thread_queue_size".into(), "512".into()] } else { Vec::new() };
+        v.extend(["-f", "gdigrab", "-draw_mouse", "1"].map(String::from));
         v.extend(["-framerate".into(), fps.to_string()]);
         v.extend(extra);
         v.extend(["-i".into(), input]);

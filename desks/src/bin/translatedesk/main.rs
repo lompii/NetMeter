@@ -261,7 +261,7 @@ fn start_job(stage: &str, at: Option<RECT>, get: impl FnOnce() -> Result<String,
         let r = get().and_then(|src| {
             JOB.lock().unwrap().stage = "Перевожу…".into();
             let to = target();
-            translate::translate(&src, &to).map(|(dst, from)| (src, dst, from))
+            translate::translate_smart(&src, &to).map(|(dst, from)| (src, dst, from))
         });
         let mut j = JOB.lock().unwrap();
         j.busy = false;
@@ -298,6 +298,7 @@ fn toggle_live() {
     popup::close();
     overlay::select(Box::new(|pick| {
         if let Some((_, r)) = pick {
+            popup::forget_pos();
             live::start(r);
         }
     }));
@@ -363,7 +364,7 @@ fn open_window() {
         });
         if live::on() {
             u.gap(4.0);
-            u.text("Живой перевод включён: область переводится сама, перевод — плашкой поверх неё.", ui::GOOD);
+            u.text("Живой перевод включён: новые строки переводятся сами, с любого языка. Плашку можно перенести: Ctrl + правая кнопка мыши.", ui::GOOD);
         }
         u.gap(10.0);
         if let Some(t) = u.tabs(&["Перевод", "История", "Настройки"], tab) {
@@ -438,7 +439,7 @@ fn open_window() {
             }
             _ => {
                 u.section("Язык текста на картинке");
-                let mut opts: Vec<String> = vec!["Авто (языки Windows)".into()];
+                let mut opts: Vec<String> = vec!["Авто (все языки сразу)".into()];
                 opts.extend(langs.iter().map(|(_, n)| n.clone()));
                 let cur = cfg_s("ocr_lang");
                 let sel = if cur.is_empty() { Some(0) } else { langs.iter().position(|(t, _)| *t == cur).map(|i| i + 1) };

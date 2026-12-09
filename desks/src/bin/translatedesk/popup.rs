@@ -28,6 +28,67 @@ struct P {
 
 thread_local! {
     static POP: RefCell<Option<P>> = RefCell::new(None);
+    /// Живая плашка, перенесённая мышью (Ctrl + правая кнопка): её левый верхний угол.
+    static MOVED: std::cell::Cell<Option<POINT>> = std::cell::Cell::new(None);
+    /// Перетаскивание: (плашка, сдвиг курсора от её угла).
+    static DRAG: std::cell::Cell<Option<(HWND, POINT)>> = std::cell::Cell::new(None);
+    static HOOK: std::cell::Cell<HHOOK> = std::cell::Cell::new(std::ptr::null_mut());
+}
+
+/// Забыть место, куда перенесли живую плашку (новая область — плашка снова у неё).
+pub fn forget_pos() {
+    MOVED.with(|m| m.set(None));
+}
+
+/// Живая плашка пропускает клики, поэтому переносим её через перехват мыши:
+/// Ctrl + правая кнопка на плашке — тащить, отпустить — оставить там.
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    if code >= 0 {
+        let info = &*(lp as *const MSLLHOOKSTRUCT);
+        let pt = info.pt;
+        match wp as u32 {
+            WM_RBUTTONDOWN if GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000 != 0 => {
+                let hwnd = POP.with(|p| p.borrow().as_ref().filter(|p| p.live).map(|p| p.hwnd));
+                if let Some(h) = hwnd {
+                    let mut r: RECT = std::mem::zeroed();
+                    GetWindowRect(h, &mut r);
+                    if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                        DRAG.with(|d| d.set(Some((h, POINT { x: pt.x - r.left, y: pt.y - r.top }))));
+                        return 1; // правый клик не уходит в игру
+                    }
+                }
+            }
+            WM_MOUSEMOVE => {
+                if let Some((h, off)) = DRAG.with(|d| d.get()) {
+                    let (x, y) = (pt.x - off.x, pt.y - off.y);
+                    SetWindowPos(h, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    MOVED.with(|m| m.set(Some(POINT { x, y })));
+                }
+            }
+            WM_RBUTTONUP => {
+                if DRAG.with(|d| d.take()).is_some() {
+                    return 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
+}
+
+fn hook_on(on: bool) {
+    unsafe {
+        let cur = HOOK.with(|h| h.get());
+        if on && cur.is_null() {
+            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), GetModuleHandleW(std::ptr::null()), 0);
+            HOOK.with(|c| c.set(h));
+        } else if !on && !cur.is_null() {
+            UnhookWindowsHookEx(cur);
+            HOOK.with(|c| c.set(std::ptr::null_mut()));
+            DRAG.with(|d| d.set(None));
+        }
+    }
 }
 
 fn scale() -> f64 {
@@ -74,6 +135,18 @@ pub fn show(at: RECT, text: &str, live: bool) {
         if y + height > wa.bottom {
             y = (at.top - height - s(4.0)).max(wa.top);
         }
+        // живую плашку перенесли мышью — держим её там (но в пределах экрана)
+        if live {
+            if let Some(p) = MOVED.with(|m| m.get()) {
+                let mon = MonitorFromPoint(p, 2);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(mon, &mut mi);
+                let wa = mi.rcWork;
+                x = p.x.min(wa.right - width).max(wa.left);
+                y = p.y.min(wa.bottom - height).max(wa.top);
+            }
+        }
         let existing = POP.with(|p| p.borrow().as_ref().map(|p| p.hwnd));
         let hwnd = match existing {
             Some(h) => {
@@ -103,6 +176,7 @@ pub fn show(at: RECT, text: &str, live: bool) {
             }
         };
         POP.with(|p| *p.borrow_mut() = Some(P { hwnd, text: text.to_string(), live, font, small }));
+        hook_on(live);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         if !live {
             // висит тем дольше, чем длиннее текст (6–30 с)
@@ -113,6 +187,7 @@ pub fn show(at: RECT, text: &str, live: bool) {
 }
 
 pub fn close() {
+    hook_on(false);
     let p = POP.with(|p| p.borrow_mut().take());
     if let Some(p) = p {
         unsafe {

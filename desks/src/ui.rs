@@ -102,6 +102,34 @@ pub fn set_icon(hwnd: HWND, id: u16) {
     }
 }
 
+/// Размер окна под содержимое `cw`×`ch` — рамка и заголовок по DPI самого окна.
+unsafe fn outer_size(hwnd: HWND, cw: i32, ch: i32) -> (i32, i32) {
+    let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+    if dpi == 0 || windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi(&mut rc, style, 0, ex, dpi) == 0 {
+        AdjustWindowRectEx(&mut rc, style, 0, ex);
+    }
+    (rc.right - rc.left, rc.bottom - rc.top)
+}
+
+/// Проверка: если область окна всё же вышла меньше содержимого (другой масштаб экрана,
+/// особенности рамки) — добавляем недостающее, чтобы низ не обрезался.
+unsafe fn fix_client(hwnd: HWND, cw: i32, ch: i32) {
+    let mut c: RECT = std::mem::zeroed();
+    if GetClientRect(hwnd, &mut c) == 0 {
+        return;
+    }
+    let (dw, dh) = (cw - (c.right - c.left), ch - (c.bottom - c.top));
+    if dw != 0 || dh != 0 {
+        let mut wr: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, wr.right - wr.left + dw, wr.bottom - wr.top + dh,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
 pub fn scale() -> f64 {
     unsafe { GetDpiForSystem() as f64 / 96.0 }
 }
@@ -157,15 +185,14 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         // первый проход — узнаём высоту, ставим окно по центру (на треть сверху)
         run(hwnd, None, None);
         let (cw, ch) = FORMS.with(|m| m.borrow().get(&(hwnd as isize)).map(|f| (f.width, f.height))).unwrap_or((cw, 100));
-        let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
-        AdjustWindowRectEx(&mut rc, style, 0, ex);
-        let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
+        let (ww, wh) = outer_size(hwnd, cw, ch);
         // по центру рабочей области (без панели задач)
         let mut wa: RECT = std::mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
         let x = (wa.left + (wa.right - wa.left - ww) / 2).max(wa.left);
         let y = (wa.top + (wa.bottom - wa.top - wh) / 2).max(wa.top);
         SetWindowPos(hwnd, std::ptr::null_mut(), x, y, ww, wh, SWP_NOZORDER);
+        fix_client(hwnd, cw, ch);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         if tick_ms > 0 {
@@ -252,11 +279,9 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             let first = form.height == 0;
             form.height = content_h;
             if !first {
-                let mut rc = RECT { left: 0, top: 0, right: form.width, bottom: content_h };
-                AdjustWindowRectEx(&mut rc, GetWindowLongW(hwnd, GWL_STYLE) as u32, 0,
-                                   GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
-                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top,
-                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                let (ww, wh) = outer_size(hwnd, form.width, content_h);
+                SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                fix_client(hwnd, form.width, content_h);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
         }

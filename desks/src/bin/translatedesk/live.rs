@@ -24,12 +24,15 @@ pub fn start(r: RECT) {
         while ON.load(Ordering::Relaxed) {
             let (px, w, h) = crate::overlay::grab(r);
             let lang = desk::common::cfg_s("ocr_lang");
-            if let Ok(text) = crate::ocr::recognize(&px, w, h, &lang) {
+            if let Ok(lines) = crate::ocr::recognize_lines(&px, w, h, &lang) {
+                let lines: Vec<String> = lines.into_iter().map(|l| l.text).collect();
                 // сравниваем без пробелов и регистра — OCR может чуть по-разному читать одно и то же
-                let key: String = text.chars().filter(|c| !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect();
+                let key: String = lines.concat().chars().filter(|c| !c.is_whitespace()).flat_map(|c| c.to_lowercase()).collect();
                 if !key.is_empty() && key != last {
-                    last = key;
-                    if let Ok((dst, _)) = crate::translate::translate(&text, &crate::target()) {
+                    // каждая строка переводится отдельно и со своего языка; старые строки — из памяти,
+                    // так что новое сообщение в чате переводится сразу, а не весь текст заново
+                    if let Ok(dst) = crate::translate::translate_lines(&lines, &crate::target()) {
+                        last = key;
                         if ON.load(Ordering::Relaxed) {
                             *OUT.lock().unwrap() = Some((r, dst));
                             crate::wake(crate::EV_LIVE);
