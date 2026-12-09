@@ -194,7 +194,32 @@ pub fn install(e: &'static Extra, replace: Option<PathBuf>) {
             // запущенный exe нельзя перезаписать, но можно переименовать
             let old = path.with_extension("old.exe");
             let _ = std::fs::remove_file(&old);
-            let moved = path.exists() && std::fs::rename(&path, &old).is_ok();
+            // файл может ненадолго держать антивирус (проверяет свежий exe) — несколько попыток
+            let mut moved = false;
+            let mut last_err = None;
+            for _ in 0..20 {
+                if !path.exists() {
+                    break;
+                }
+                match std::fs::rename(&path, &old) {
+                    Ok(()) => {
+                        moved = true;
+                        break;
+                    }
+                    Err(er) => last_err = Some(er),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            if path.exists() && !moved {
+                let busy = last_err.as_ref().and_then(|e| e.raw_os_error()) == Some(32);
+                return Err(if busy {
+                    format!("файл {} занят другой программой. Закрой {} (значок в трее → «Выход»); если она запущена \
+                             от имени администратора — закрой её там же. Ещё файл может держать антивирус: \
+                             загляни в «Безопасность Windows» → «Журнал защиты».", e.exe(), e.title)
+                } else {
+                    last_err.map(|e| e.to_string()).unwrap_or_default()
+                });
+            }
             if let Err(er) = std::fs::write(&path, &b) {
                 if moved {
                     let _ = std::fs::rename(&old, &path);
