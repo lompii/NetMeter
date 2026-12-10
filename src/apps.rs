@@ -364,7 +364,7 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
     let per = ["за сегодня", "за вчера", "за 7 дней", "за этот месяц"][period_v.min(3)];
     u.text_f(&format!("Всего {per}: {}", fmt_size(all)), ui::FG, ui::Font::Big);
     u.gap(2.0);
-    u.text(&format!("скачано {}  ·  отдано {}", fmt_size(all_rx), fmt_size(all_tx)), ui::DIM);
+    u.text("всё вместе — и что скачал, и что отправил", ui::DIM);
     u.gap(10.0);
     if rows.is_empty() {
         u.text("По программам пока нет данных — NetMeter считает их с момента запуска.", ui::DIM);

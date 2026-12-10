@@ -102,7 +102,8 @@ pub fn create(page: usize) {
     // подсветка пунктов меню при наведении (0…1) и когда кадр был в прошлый раз
     let mut glow = vec![0.0f64; PAGES.len() + 1];
     let mut glow_t = std::time::Instant::now();
-    let mut fast = false;
+    // какой таймер перерисовки сейчас стоит (меняем, только когда нужен другой)
+    let mut cur_tick = if festive { 80 } else { 1000 };
     let base_tick = if festive { 80 } else { 1000 };
     let sc0 = ui::scale();
     let ow0 = with_app(|a| a.overview_size().0).unwrap_or((928.0 * sc0) as i32);
@@ -154,10 +155,8 @@ pub fn create(page: usize) {
             }
             *g = ng;
         }
-        if moving != fast {
-            fast = moving;
-            u.set_tick(if moving { 16 } else { base_tick });
-        }
+        // сколько ждать до следующего кадра: анимация подсветки — 16 мс, страницы с прогрессом — 150–200 мс
+        let mut want = if moving { 16 } else { base_tick };
         let gl = glow.clone();
         let Some(nav_hit) = with_app(|a| u.canvas(|dc| a.side_nav_into(dc, 0, ban, side, nav_h, page, &PAGES, &gl))) else {
             u.skip();
@@ -198,8 +197,7 @@ pub fn create(page: usize) {
             P_SPEED => {
                 u.section("Тест скорости");
                 if crate::speedwin::page(u) {
-                    u.set_tick(150); // цифры и график по ходу замера
-                    fast = true;
+                    want = want.min(150); // цифры и график по ходу замера
                 }
             }
             P_REPLAY | P_TRANSLATE | P_BOOST | P_SOUND => {
@@ -216,22 +214,24 @@ pub fn create(page: usize) {
                     _ => crate::settings::sound_body(u),
                 }
                 if crate::extras::dl(e).running {
-                    u.set_tick(200);
-                    fast = true;
+                    want = want.min(200);
                 }
             }
             P_ZAPRET => {
                 let Some(snap) = crate::settings::snap() else { u.skip(); return true };
                 crate::settings::zapret_body(u, &snap);
                 if crate::extras::dl(&crate::extras::ZAPRET).running || crate::zapret::svc().busy {
-                    u.set_tick(200); // прогресс скачивания и проверки
-                    fast = true;
+                    want = want.min(200); // прогресс скачивания и проверки
                 }
             }
             _ => {
                 let Some(snap) = crate::settings::snap() else { u.skip(); return true };
                 crate::settings::tab_body(u, page - P_SETTINGS, &snap, &mut reopen);
             }
+        }
+        if want != cur_tick {
+            cur_tick = want;
+            u.set_tick(want);
         }
         last_h = u.pos().1 + pad;
         u.set_min_h(ban + nav_h);

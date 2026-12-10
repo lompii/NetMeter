@@ -595,9 +595,20 @@ impl Ui {
 
     /// Где мышь (координаты окна), если она над этим окном.
     pub fn mouse(&self) -> Option<(i32, i32)> {
-        // берём из сообщений мыши, а не «какое окно под курсором» каждый кадр: тот опрос иногда
-        // на миг возвращал другое окно, и подсветка пункта под неподвижной мышью мигала
-        MOUSE.with(|m| m.borrow().get(&(self.hwnd as isize)).copied())
+        // Где курсор — по его положению и размерам окна, без «какое окно под курсором» и без
+        // WM_MOUSELEAVE: те на миг давали «мыши нет», и подсветка пункта под неподвижной мышью мигала.
+        // Мышь стоит — ответ каждый кадр одинаковый.
+        unsafe {
+            if IsIconic(self.hwnd) != 0 || IsWindowVisible(self.hwnd) == 0 {
+                return None;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(self.hwnd, &mut pt);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(self.hwnd, &mut rc);
+            (pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom).then_some((pt.x, pt.y))
+        }
     }
 
     /// Сменить частоту перерисовки (быстро — пока идёт анимация).
