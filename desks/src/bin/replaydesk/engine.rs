@@ -203,8 +203,54 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
 
 fn ffmpeg_cmd(ff: &Path) -> Command {
     let mut c = Command::new(ff);
-    c.creation_flags(NO_WINDOW);
+    // пониже обычного: игре процессор достаётся первой
+    c.creation_flags(NO_WINDOW | 0x0000_4000 /* BELOW_NORMAL_PRIORITY_CLASS */);
     c
+}
+
+/// FFmpeg живёт ровно столько, сколько Replay Desk: если программу закроют, обновят или она вылетит,
+/// Windows сама завершит FFmpeg (раньше он мог остаться и дальше писать экран, отнимая FPS).
+fn tie_to_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    unsafe {
+        let job = *JOB.get_or_init(|| {
+            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !j.is_null() {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info as *const _ as *const _,
+                                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32);
+            }
+            j as usize
+        });
+        if job != 0 {
+            AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
+        }
+    }
+}
+
+/// Завершить FFmpeg, оставшийся от прошлого запуска (старые версии не привязывали его к программе).
+pub fn kill_leftovers() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::*;
+    let ours = [desk::common::app_dir().join("tools"), base_dir()];
+    for (pid, _, name) in desk::util::processes() {
+        if name != "ffmpeg.exe" {
+            continue;
+        }
+        let Some(p) = desk::util::process_path(pid) else { continue };
+        if ours.iter().any(|d| p.starts_with(d)) {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 0);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ видеокарта
@@ -327,7 +373,10 @@ pub fn start() {
     cmd.args(&a).stdin(if audio { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::null());
     cmd.stderr(log.map(Stdio::from).unwrap_or(Stdio::null()));
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => {
+            tie_to_us(&c);
+            c
+        }
         Err(e) => {
             set_err(format!("Не запустился FFmpeg: {e}"));
             return;
@@ -428,7 +477,7 @@ fn queue_ok(ff: &Path) -> bool {
 static ALT_CAPTURE: AtomicBool = AtomicBool::new(false);
 
 fn source_args(fps: i32, queue: bool) -> Result<Vec<String>, String> {
-    let dxgi = (cfg_n("capture", 0.0) as i32 == 1) != ALT_CAPTURE.load(Ordering::Relaxed);
+    let dxgi = (cfg_n("capture", 1.0) as i32 == 1) != ALT_CAPTURE.load(Ordering::Relaxed);
     let mons = desk::common::monitors();
     let src = cfg_n("src", 0.0) as i32;
     let even = |v: i32| v & !1;

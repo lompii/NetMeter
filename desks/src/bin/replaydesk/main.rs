@@ -103,6 +103,8 @@ fn main() {
     if let Some(ff) = engine::find_ffmpeg() {
         engine::probe(ff);
     }
+    // FFmpeg, оставшийся от прошлого запуска (старые версии), — закрыть, чтобы не писал экран зря
+    engine::kill_leftovers();
     // буфер сразу при запуске — когда кодировщик найден
     if cfg_b("auto_start_buffer", true) && engine::find_ffmpeg().is_some() {
         std::thread::spawn(|| {
@@ -314,6 +316,10 @@ fn open_window(tab: usize) {
         }
         u.gap(2.0);
         u.text(&line, ui::DIM);
+        if st.running {
+            u.gap(2.0);
+            u.text("Буфер пишет экран всё время — и когда окно закрыто (значок в трее). Не нужен в игре — «Остановить буфер» или ПКМ по значку → «Выход».", ui::DIM);
+        }
         u.gap(10.0);
         u.row(|u| {
             if rec.is_some() {
@@ -495,7 +501,7 @@ fn open_window(tab: usize) {
                 }
                 u.gap(6.0);
                 u.text("Захват экрана", ui::FG);
-                if let Some(i) = u.choice(&["Обычный", "Быстрый (DXGI, для игр)"], Some(cfg_n("capture", 0.0) as usize)) {
+                if let Some(i) = u.choice(&["Обычный", "Быстрый (DXGI, для игр)"], Some(cfg_n("capture", 1.0) as usize)) {
                     cfg_set("capture", json!(i));
                 }
                 u.gap(4.0);
