@@ -245,6 +245,14 @@ impl Http {
                                             body.len() as u32, 0) != 0
                 && WinHttpReceiveResponse(r, std::ptr::null_mut()) != 0;
             if ok {
+                // сервер ответил ошибкой (лимит, блокировка) — это не данные для замера
+                let mut code = 0u32;
+                let mut len = 4u32;
+                WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(),
+                                    &mut code as *mut u32 as *mut _, &mut len, std::ptr::null_mut());
+                ok = (200..300).contains(&code);
+            }
+            if ok {
                 let mut chunk = vec![0u8; 65536];
                 loop {
                     let mut got = 0u32;
@@ -383,7 +391,7 @@ pub fn speedtest(st: SpeedShared) {
                         }
                         ok
                     } else {
-                        h.request("GET", "/__down?bytes=100000000", &[], |c| {
+                        h.request("GET", "/__down?bytes=25000000", &[], |c| {
                             total.fetch_add(c.len() as u64, Ordering::Relaxed);
                             Instant::now() < stop
                         })
@@ -461,7 +469,7 @@ pub fn speedtest(st: SpeedShared) {
     let payload: Arc<Vec<u8>> = Arc::new({
         // «случайные» данные, чтобы их не сжали по дороге
         let mut x: u64 = 0x9E3779B97F4A7C15 ^ Instant::now().elapsed().as_nanos() as u64 ^ down.to_bits();
-        (0..4_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+        (0..2_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
     });
     let up = run(4, UP_S, true, payload);
     let res = {

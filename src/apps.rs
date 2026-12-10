@@ -179,7 +179,19 @@ impl Default for Apps {
 
 /// Красивое имя программы: steam.exe → Steam, известные — по-человечески.
 pub fn pretty(exe: &str) -> String {
-    let known = [("steam.exe", "Steam"), ("steamwebhelper.exe", "Steam (браузер)"), ("chrome.exe", "Google Chrome"),
+    let known = [("?", "Закрытые программы"), ("java.exe", "Java (Minecraft и др.)"), ("javaw.exe", "Java (Minecraft и др.)"),
+                 ("claude.exe", "Claude"), ("tailscaled.exe", "Tailscale"), ("tailscale-ipn.exe", "Tailscale"),
+                 ("sunshine.exe", "Sunshine (стрим ПК)"), ("msedgewebview2.exe", "Встроенный браузер Windows (WebView)"),
+                 ("gamingservices.exe", "Xbox — игровые службы"), ("onedrive.sync.service.exe", "OneDrive"),
+                 ("nvcontainer.exe", "NVIDIA"), ("nvidia overlay.exe", "NVIDIA Overlay"), ("netmeter.exe", "NetMeter"),
+                 ("zapretdesk.exe", "Zapret Desk"), ("replaydesk.exe", "Replay Desk"), ("translatedesk.exe", "Translate Desk"),
+                 ("boostdesk.exe", "Boost Desk"), ("sounddesk.exe", "Sound Desk"), ("rvcontrolsvc.exe", "Radmin VPN"),
+                 ("winws.exe", "Zapret (обход)"), ("winws2.exe", "Zapret 2 (обход)"), ("searchhost.exe", "Поиск Windows"),
+                 ("wuauclt.exe", "Обновления Windows"), ("mobsync.exe", "Синхронизация Windows"),
+                 ("lghub_updater.exe", "Logitech G HUB"), ("epicwebhelper.exe", "Epic Games (браузер)"),
+                 ("rockstarservice.exe", "Rockstar"), ("launcher.exe", "Лаунчер"), ("socialclubhelper.exe", "Rockstar Social Club"),
+                 ("playgtav.exe", "GTA 5"), ("ragemp_v.exe", "RAGE MP"), ("ragemp_game_ui.exe", "RAGE MP"),
+                 ("steam.exe", "Steam"), ("steamwebhelper.exe", "Steam (браузер)"), ("chrome.exe", "Google Chrome"),
                  ("msedge.exe", "Microsoft Edge"), ("firefox.exe", "Firefox"), ("browser.exe", "Яндекс Браузер"),
                  ("opera.exe", "Opera"), ("discord.exe", "Discord"), ("telegram.exe", "Telegram"),
                  ("cs2.exe", "Counter-Strike 2"), ("gta5.exe", "GTA 5"), ("gta5_enhanced.exe", "GTA 5 Enhanced"),
@@ -290,76 +302,88 @@ pub fn open_window() {
 }
 
 /// Содержимое «Трафик по программам». false — данных сейчас нет (кадр пропущен).
-/// Как упорядочить список программ (запоминается, пока NetMeter открыт).
-static SORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Порог: показывать программы от … (0 — все от 100 КБ)
-static MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Больше → меньше (false) или меньше → больше (true). Запоминается, пока NetMeter открыт.
+static LEAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let period_v = *period;
-    {
-        let Some((mut rows, status, total)) = with_app(|a| {
-            let d = today();
-            let (day, yest, ym) = (d.iso(), crate::stats::add_days_pub(d, -1).iso(), d.ym());
-            let week: Vec<String> = (0..7).map(|i| crate::stats::add_days_pub(d, -i).iso()).collect();
-            let pred = |k: &str| match period_v {
-                0 => k == day,
-                1 => k == yest,
-                2 => week.iter().any(|w| w == k),
-                _ => k.starts_with(&ym),
-            };
-            let rows = a.apps_sum(&pred);
-            let total = match period_v {
-                0 => a.usage.day_total(&day),
-                1 => a.usage.day_total(&yest),
-                2 => week.iter().map(|w| a.usage.day_total(w)).sum(),
-                _ => a.usage.month_total(&ym),
-            };
-            (rows, a.apps.status.clone(), total)
-        }) else { u.skip(); return false };
-        if let Some(i) = u.choice(&["Сегодня", "Вчера", "7 дней", "Этот месяц"], Some(period_v)) {
-            *period = i;
+    let Some((mut rows, status, (all_rx, all_tx))) = with_app(|a| {
+        let d = today();
+        let (day, yest, ym) = (d.iso(), crate::stats::add_days_pub(d, -1).iso(), d.ym());
+        let week: Vec<String> = (0..7).map(|i| crate::stats::add_days_pub(d, -i).iso()).collect();
+        let pred = |k: &str| match period_v {
+            0 => k == day,
+            1 => k == yest,
+            2 => week.iter().any(|w| w == k),
+            _ => k.starts_with(&ym),
+        };
+        // весь трафик через сетевую карту за период: (скачано, отдано)
+        let mut all = (0.0, 0.0);
+        for (k, d) in a.usage.v["days"].as_object().into_iter().flatten() {
+            if pred(k) {
+                all.0 += d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0);
+                all.1 += d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
+            }
         }
+        (a.apps_sum(&pred), a.apps.status.clone(), all)
+    }) else { u.skip(); return false };
+    if let Some(i) = u.choice(&["Сегодня", "Вчера", "7 дней", "Этот месяц"], Some(period_v)) {
+        *period = i;
+    }
+    u.gap(6.0);
+    let least = LEAST.load(Relaxed);
+    if let Some(i) = u.choice(&["Больше всего", "Меньше всего"], Some(least as usize)) {
+        LEAST.store(i == 1, Relaxed);
+    }
+    u.gap(10.0);
+    if !status.is_empty() {
+        u.text(&status, ui::BAD);
         u.gap(6.0);
-        let sort = SORT.load(Relaxed);
-        if let Some(i) = u.choice(&["Больше всего", "Меньше всего", "Больше скачали", "Больше отдали", "По имени"], Some(sort)) {
-            SORT.store(i, Relaxed);
+    }
+    // одна цифра на программу: сколько всего (скачала + отдала); несколько exe одной программы — вместе;
+    // мелочь до 100 КБ не показываем
+    let mut merged: Vec<(String, f64, f64)> = Vec::new();
+    for (n, rx, tx) in rows.drain(..) {
+        let p = pretty(&n);
+        match merged.iter_mut().find(|m| m.0 == p) {
+            Some(m) => { m.1 += rx; m.2 += tx; }
+            None => merged.push((p, rx, tx)),
         }
+    }
+    merged.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap());
+    rows = merged;
+    rows.retain(|r| r.1 + r.2 >= 100.0 * 1024.0);
+    let sum: f64 = rows.iter().map(|r| r.1 + r.2).sum();
+    let top = rows.iter().map(|r| r.1 + r.2).fold(0.0, f64::max);
+    if LEAST.load(Relaxed) {
+        rows.reverse();
+    }
+    // сверху — сколько всего съел интернет за период (по сетевой карте, как в лимите трафика)
+    let all = (all_rx + all_tx).max(sum);
+    let per = ["за сегодня", "за вчера", "за 7 дней", "за этот месяц"][period_v.min(3)];
+    u.text_f(&format!("Всего {per}: {}", fmt_size(all)), ui::FG, ui::Font::Big);
+    u.gap(2.0);
+    u.text(&format!("скачано {}  ·  отдано {}", fmt_size(all_rx), fmt_size(all_tx)), ui::DIM);
+    u.gap(10.0);
+    if rows.is_empty() {
+        u.text("По программам пока нет данных — NetMeter считает их с момента запуска.", ui::DIM);
+        return true;
+    }
+    u.text("Кто сколько съел (полоска — по сравнению с самой «прожорливой», проценты — доля от всего):", ui::DIM);
+    u.gap(6.0);
+    for (name, rx, tx) in &rows {
+        let t = rx + tx;
+        let pct = 100.0 * t / all.max(1.0);
+        let p = if pct >= 1.0 { format!("{pct:.0}%") } else { "<1%".to_string() };
+        u.bar_row(name, &fmt_size(t), &p, t / top.max(1.0));
+    }
+    // часть трафика Windows не привязывает к программе (или NetMeter был закрыт) — показываем честно, одной строкой
+    let unknown = all - sum;
+    if unknown >= 1048576.0 && unknown / all.max(1.0) >= 0.02 {
         u.gap(6.0);
-        let min_i = MIN.load(Relaxed);
-        if let Some(i) = u.choice(&["Все", "от 10 МБ", "от 100 МБ", "от 1 ГБ"], Some(min_i)) {
-            MIN.store(i, Relaxed);
-        }
-        let min_b = [100.0 * 1024.0, 10.0 * 1048576.0, 100.0 * 1048576.0, 1073741824.0][MIN.load(Relaxed).min(3)];
-        match SORT.load(Relaxed) {
-            1 => rows.sort_by(|a, b| (a.1 + a.2).partial_cmp(&(b.1 + b.2)).unwrap()),
-            2 => rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap()),
-            3 => rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap()),
-            4 => rows.sort_by_key(|r| pretty(&r.0).to_lowercase()),
-            _ => {}
-        }
-        u.gap(8.0);
-        if !status.is_empty() {
-            u.text(&status, ui::BAD);
-            u.gap(6.0);
-        }
-        let sum: f64 = rows.iter().map(|r| r.1 + r.2).sum();
-        if rows.is_empty() {
-            u.text("Пока нет данных — NetMeter считает трафик программ с момента запуска.", ui::DIM);
-        }
-        // все программы, у кого набралось хоть 100 КБ — без непонятной строки «остальное»
-        let _ = sum;
-        let shown: Vec<&(String, f64, f64)> = rows.iter().filter(|r| r.1 + r.2 >= min_b).collect();
-        if !rows.is_empty() {
-            u.gap(4.0);
-            u.text(&format!("Программ: {}  ·  всего за период: {}", shown.len(), fmt_size(total)), ui::DIM);
-            u.gap(4.0);
-        }
-        for (name, rx, tx) in shown.into_iter().map(|r| (&r.0, &r.1, &r.2)) {
-            let share = if total > 0.0 { format!("   {:.0}%", (100.0 * (rx + tx) / total).min(100.0)) } else { String::new() };
-            u.list_row(&pretty(name), &format!("↓ {}   ↑ {}{share}", fmt_size(*rx), fmt_size(*tx)), ui::FG, false);
-        }
+        u.text(&format!("Ещё {} ({:.0}%) — без программы: Windows не указала, чей это трафик, или NetMeter был закрыт.",
+                        fmt_size(unknown), 100.0 * unknown / all), ui::DIM);
     }
     true
 }

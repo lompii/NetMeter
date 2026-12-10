@@ -155,7 +155,7 @@ pub fn page(u: &mut ui::Ui) -> bool {
 
     // плитки: загрузка, отдача, пинг + график
     let (x, y) = u.pos();
-    let wd = u.form_w() - x - u.pad();
+    let wd = u.width();
     let th = s(92.0);
     let gh = s(90.0);
     let (big, small) = fonts(sc);
@@ -235,7 +235,7 @@ pub fn page(u: &mut ui::Ui) -> bool {
         if last.len() >= 2 {
             let (x, y) = u.pos();
             let h = s(46.0);
-            let wd = u.form_w() - x - u.pad();
+            let wd = u.width();
             let downs: Vec<f64> = last.iter().map(|r| r.down).collect();
             let ups: Vec<f64> = last.iter().map(|r| r.up).collect();
             let max = downs.iter().chain(ups.iter()).cloned().fold(1.0, f64::max) * 1.1;

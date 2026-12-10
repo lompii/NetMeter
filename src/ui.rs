@@ -610,6 +610,11 @@ impl Ui {
     }
 
     /// Ширина окна целиком.
+    /// Ширина текущей области раскладки.
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
     pub fn form_w(&self) -> i32 {
         self.width + 2 * self.pad
     }
@@ -702,6 +707,29 @@ impl Ui {
         let (rw, _) = self.measure(right, Font::Norm);
         self.draw(x + self.width - self.s(10.0) - rw, y + self.s(5.0), right, Font::Norm, DIM);
         self.clicked(RECT { left: x, top: y, right: x + self.width, bottom: y + h })
+    }
+
+    /// Строка с полосой-долей (как в «Использовании данных» Windows): имя, справа размер и проценты,
+    /// подложка закрашена на `frac` ширины.
+    pub fn bar_row(&mut self, left: &str, size: &str, pct: &str, frac: f64) {
+        let (_, th) = self.measure(left, Font::Bold);
+        let h = th + self.s(14.0);
+        let (x, y) = (self.x, self.y);
+        self.y += h + self.s(4.0);
+        self.fill(x, y, x + self.width, y + h, card());
+        let acc = crate::style::accent();
+        let bw = (self.width as f64 * frac.clamp(0.0, 1.0)).round() as i32;
+        if bw > 0 {
+            self.fill(x, y, x + bw.max(self.s(3.0)), y + h, mix_u32(card(), acc, 0.30));
+            self.fill(x, y, x + self.s(3.0), y + h, acc);
+        }
+        let ty = y + (h - th) / 2;
+        self.draw(x + self.s(12.0), ty, left, Font::Bold, FG);
+        let (pw, _) = self.measure(pct, Font::Norm);
+        let px = x + self.width - self.s(12.0) - self.s(44.0).max(pw);
+        self.draw(x + self.width - self.s(12.0) - pw, ty, pct, Font::Norm, DIM);
+        let (sw, _) = self.measure(size, Font::Bold);
+        self.draw(px - self.s(14.0) - sw, ty, size, Font::Bold, FG);
     }
 
     /// Иконка из ресурсов exe.
