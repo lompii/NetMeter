@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::stats::Hit;
 use crate::{ui, with_app};
 
-pub const PAGES: [&str; 12] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система", "Zapret", "Клипы", "Перевод"];
+pub const PAGES: [&str; 15] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система", "Zapret", "Клипы", "Перевод", "Игровой режим", "Звук", "Тест скорости"];
 pub const P_OVERVIEW: usize = 0;
 pub const P_APPS: usize = 1;
 pub const P_LAN: usize = 2;
@@ -18,6 +18,9 @@ pub const P_SETTINGS: usize = 3;
 pub const P_ZAPRET: usize = 9;
 pub const P_REPLAY: usize = 10;
 pub const P_TRANSLATE: usize = 11;
+pub const P_BOOST: usize = 12;
+pub const P_SOUND: usize = 13;
+pub const P_SPEED: usize = 14;
 
 static WIN: AtomicIsize = AtomicIsize::new(0);
 static HOST: AtomicIsize = AtomicIsize::new(0);
@@ -76,7 +79,8 @@ pub fn create(page: usize) {
             P_OVERVIEW => { with_app(|a| a.open_stats()); }
             P_APPS => crate::apps::open_window(),
             P_LAN => crate::lan::open_window(),
-            P_ZAPRET | P_REPLAY | P_TRANSLATE => crate::settings::open(4),
+            P_SPEED => crate::speedwin::open_window(),
+            P_ZAPRET | P_REPLAY | P_TRANSLATE | P_BOOST | P_SOUND => crate::settings::open(4),
             _ => crate::settings::open(page - P_SETTINGS),
         }
         return;
@@ -191,9 +195,26 @@ pub fn create(page: usize) {
                 u.section("Кто в моей сети");
                 crate::lan::page(u, &mut lan, false);
             }
-            P_REPLAY | P_TRANSLATE => {
-                let e = if page == P_REPLAY { &crate::extras::REPLAY } else { &crate::extras::TRANSLATE };
-                if page == P_REPLAY { crate::settings::replay_body(u) } else { crate::settings::translate_body(u) }
+            P_SPEED => {
+                u.section("Тест скорости");
+                if crate::speedwin::page(u) {
+                    u.set_tick(150); // цифры и график по ходу замера
+                    fast = true;
+                }
+            }
+            P_REPLAY | P_TRANSLATE | P_BOOST | P_SOUND => {
+                let e = match page {
+                    P_REPLAY => &crate::extras::REPLAY,
+                    P_TRANSLATE => &crate::extras::TRANSLATE,
+                    P_BOOST => &crate::extras::BOOST,
+                    _ => &crate::extras::SOUND,
+                };
+                match page {
+                    P_REPLAY => crate::settings::replay_body(u),
+                    P_TRANSLATE => crate::settings::translate_body(u),
+                    P_BOOST => crate::settings::boost_body(u),
+                    _ => crate::settings::sound_body(u),
+                }
                 if crate::extras::dl(e).running {
                     u.set_tick(200);
                     fast = true;

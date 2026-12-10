@@ -232,7 +232,7 @@ impl Http {
     }
 
     /// Запрос; `on_chunk` получает число прочитанных байт и может вернуть false, чтобы остановиться.
-    fn request(&self, verb: &str, path: &str, body: &[u8], mut on_chunk: impl FnMut(usize) -> bool) -> bool {
+    fn request(&self, verb: &str, path: &str, body: &[u8], mut on_chunk: impl FnMut(&[u8]) -> bool) -> bool {
         unsafe {
             let r = WinHttpOpenRequest(self.c, w(verb).as_ptr(), w(path).as_ptr(), std::ptr::null(),
                                        std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE);
@@ -252,7 +252,7 @@ impl Http {
                         ok = false;
                         break;
                     }
-                    if got == 0 || !on_chunk(got as usize) {
+                    if got == 0 || !on_chunk(&chunk[..got as usize]) {
                         break;
                     }
                 }
@@ -279,89 +279,249 @@ pub struct SpeedTest {
     pub down: Option<f64>, // Мбит/с
     pub up: Option<f64>,
     pub ping: Option<f64>,
+    /// разброс пинга (джиттер), мс
+    pub jitter: Option<f64>,
+    /// пинг во время загрузки — насколько сеть «тормозит» под нагрузкой
+    pub loaded: Option<f64>,
+    /// город сервера Cloudflare (код аэропорта, напр. ARN)
+    pub colo: String,
+    /// 0..1 — сколько теста пройдено
+    pub frac: f64,
+    /// скорость по ходу теста, Мбит/с: загрузка, потом отдача
+    pub live_down: Vec<f64>,
+    pub live_up: Vec<f64>,
     pub err: String,
 }
 
 pub type SpeedShared = std::sync::Arc<std::sync::Mutex<SpeedTest>>;
 
-/// Тест скорости через speed.cloudflare.com: пинг, 8 с загрузки в 4 потока, 7 с отдачи в 3 потока.
+const SPEED_HOST: &str = "speed.cloudflare.com";
+
+/// Время TCP-подключения к серверу теста, мс (ICMP Cloudflare часто режет — так точнее).
+fn tcp_ping(ip: std::net::Ipv4Addr) -> Option<f64> {
+    let t = Instant::now();
+    let s = TcpStream::connect_timeout(&SocketAddr::from((ip, 443)), Duration::from_millis(1500)).ok()?;
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    drop(s);
+    Some(ms)
+}
+
+fn median(v: &mut Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    Some(v[v.len() / 2])
+}
+
+/// Тест скорости через speed.cloudflare.com: пинг и джиттер, 10 с загрузки в 6 потоков (с пингом под нагрузкой),
+/// 8 с отдачи в 4 потока. Первые 1,5 с каждой части — разгон, в итог не идут. Результат — в историю.
 pub fn speedtest(st: SpeedShared) {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
-    const HOST: &str = "speed.cloudflare.com";
+    const DOWN_S: f64 = 10.0;
+    const UP_S: f64 = 8.0;
+    const WARM: f64 = 1.5;
+    const TOTAL: f64 = 2.0 + DOWN_S + UP_S;
     {
         let mut g = st.lock().unwrap();
         *g = SpeedTest { running: true, phase: "Пинг…".into(), ..Default::default() };
     }
-    let p = Pinger::new();
-    let ping = resolve(HOST).and_then(|ip| {
-        (0..4).filter_map(|_| p.icmp(ip, 1000)).fold(None, |a: Option<f64>, v| Some(a.map_or(v, |a| a.min(v))))
-    });
-    st.lock().unwrap().ping = ping;
-
-    // --- загрузка ---
-    st.lock().unwrap().phase = "Загрузка…".into();
-    let total = Arc::new(AtomicU64::new(0));
-    let stop = Instant::now() + Duration::from_secs(8);
-    let t0 = Instant::now();
-    let hs: Vec<_> = (0..4).map(|_| {
-        let total = total.clone();
-        std::thread::spawn(move || {
-            while Instant::now() < stop {
-                let ok = Http::new(HOST).map_or(false, |h| h.request("GET", "/__down?bytes=50000000", &[], |n| {
-                    total.fetch_add(n as u64, Ordering::Relaxed);
-                    Instant::now() < stop
-                }));
-                if !ok {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        })
-    }).collect();
-    while hs.iter().any(|h| !h.is_finished()) {
-        std::thread::sleep(Duration::from_millis(250));
-        let v = total.load(Ordering::Relaxed) as f64 * 8.0 / t0.elapsed().as_secs_f64().max(0.01) / 1e6;
-        st.lock().unwrap().down = Some(v);
-    }
-    let got = total.load(Ordering::Relaxed);
-    st.lock().unwrap().down = Some(got as f64 * 8.0 / t0.elapsed().as_secs_f64().max(0.01) / 1e6);
-    if got == 0 {
+    let fail = |why: &str| {
         let mut g = st.lock().unwrap();
         g.phase = "Ошибка".into();
-        g.err = "сервер теста недоступен".into();
+        g.err = why.into();
         g.running = false;
-        return;
+    };
+    let Some(ip) = resolve(SPEED_HOST) else { return fail("нет интернета или DNS не отвечает") };
+
+    // --- пинг и джиттер, заодно город сервера ---
+    let colo = https_get(SPEED_HOST, "/cdn-cgi/trace")
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("colo=").map(|c| c.trim().to_string())))
+        .unwrap_or_default();
+    let mut pings = Vec::new();
+    for i in 0..10 {
+        if let Some(v) = tcp_ping(ip) {
+            pings.push(v);
+        }
+        st.lock().unwrap().frac = (i + 1) as f64 / 10.0 * 2.0 / TOTAL;
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if pings.is_empty() {
+        return fail("сервер теста недоступен");
+    }
+    let jitter = if pings.len() > 1 {
+        pings.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / (pings.len() - 1) as f64
+    } else {
+        0.0
+    };
+    let ping = pings.iter().cloned().fold(f64::MAX, f64::min);
+    {
+        let mut g = st.lock().unwrap();
+        g.ping = Some(ping);
+        g.jitter = Some(jitter);
+        g.colo = colo.clone();
+        g.phase = "Загрузка…".into();
+    }
+
+    // общий счётчик + замер скорости по ходу (каждые 250 мс) и итог без разгона
+    let run = |threads: usize, secs: f64, up: bool, payload: Arc<Vec<u8>>| -> f64 {
+        let total = Arc::new(AtomicU64::new(0));
+        let t0 = Instant::now();
+        let stop = t0 + Duration::from_secs_f64(secs);
+        let hs: Vec<_> = (0..threads).map(|_| {
+            let (total, payload) = (total.clone(), payload.clone());
+            std::thread::spawn(move || {
+                // одно соединение на поток — без нового TLS-рукопожатия на каждый запрос
+                let Some(h) = Http::new(SPEED_HOST) else { return };
+                while Instant::now() < stop {
+                    let ok = if up {
+                        let ok = h.request("POST", "/__up", &payload, |_| true);
+                        if ok {
+                            total.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                        }
+                        ok
+                    } else {
+                        h.request("GET", "/__down?bytes=100000000", &[], |c| {
+                            total.fetch_add(c.len() as u64, Ordering::Relaxed);
+                            Instant::now() < stop
+                        })
+                    };
+                    if !ok {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            })
+        }).collect();
+        let (mut warm_b, mut warm_t) = (None::<u64>, 0.0);
+        let mut last = (0u64, 0.0f64);
+        while hs.iter().any(|h| !h.is_finished()) {
+            std::thread::sleep(Duration::from_millis(250));
+            let (b, t) = (total.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
+            if warm_b.is_none() && t >= WARM {
+                warm_b = Some(b);
+                warm_t = t;
+            }
+            let v = (b - last.0) as f64 * 8.0 / (t - last.1).max(0.01) / 1e6;
+            last = (b, t);
+            let avg = match warm_b {
+                Some(wb) if t > warm_t + 0.5 => (b - wb) as f64 * 8.0 / (t - warm_t) / 1e6,
+                _ => b as f64 * 8.0 / t.max(0.01) / 1e6,
+            };
+            let mut g = st.lock().unwrap();
+            if up {
+                g.live_up.push(v);
+                g.up = Some(avg);
+                g.frac = ((2.0 + DOWN_S + t.min(UP_S)) / TOTAL).min(1.0);
+            } else {
+                g.live_down.push(v);
+                g.down = Some(avg);
+                g.frac = (2.0 + t.min(DOWN_S)) / TOTAL;
+            }
+        }
+        let (b, t) = (total.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
+        match warm_b {
+            Some(wb) if t > warm_t + 0.5 && b > wb => (b - wb) as f64 * 8.0 / (t - warm_t) / 1e6,
+            _ => b as f64 * 8.0 / t.max(0.01) / 1e6,
+        }
+    };
+
+    // --- загрузка + пинг под нагрузкой ---
+    let busy = Arc::new(AtomicBool::new(true));
+    let lp = {
+        let busy = busy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(WARM));
+            let mut v = Vec::new();
+            while busy.load(Ordering::Relaxed) {
+                if let Some(p) = tcp_ping(ip) {
+                    v.push(p);
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            median(&mut v)
+        })
+    };
+    let down = run(6, DOWN_S, false, Arc::new(Vec::new()));
+    busy.store(false, Ordering::Relaxed);
+    let loaded = lp.join().ok().flatten();
+    {
+        let mut g = st.lock().unwrap();
+        g.down = Some(down);
+        g.loaded = loaded;
+        if down <= 0.0 {
+            drop(g);
+            return fail("сервер теста недоступен");
+        }
+        g.phase = "Отдача…".into();
     }
 
     // --- отдача ---
-    st.lock().unwrap().phase = "Отдача…".into();
     let payload: Arc<Vec<u8>> = Arc::new({
         // «случайные» данные, чтобы их не сжали по дороге
-        let mut x: u64 = 0x9E3779B97F4A7C15 ^ t0.elapsed().as_nanos() as u64;
-        (0..2_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+        let mut x: u64 = 0x9E3779B97F4A7C15 ^ Instant::now().elapsed().as_nanos() as u64 ^ down.to_bits();
+        (0..4_000_000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
     });
-    let sent = Arc::new(AtomicU64::new(0));
-    let stop = Instant::now() + Duration::from_secs(7);
-    let t0 = Instant::now();
-    let hs: Vec<_> = (0..3).map(|_| {
-        let (sent, payload) = (sent.clone(), payload.clone());
-        std::thread::spawn(move || {
-            while Instant::now() < stop {
-                if Http::new(HOST).map_or(false, |h| h.request("POST", "/__up", &payload, |_| true)) {
-                    sent.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                } else {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-        })
-    }).collect();
-    while hs.iter().any(|h| !h.is_finished()) {
-        std::thread::sleep(Duration::from_millis(250));
-        let v = sent.load(Ordering::Relaxed) as f64 * 8.0 / t0.elapsed().as_secs_f64().max(0.01) / 1e6;
-        st.lock().unwrap().up = Some(v);
+    let up = run(4, UP_S, true, payload);
+    let res = {
+        let mut g = st.lock().unwrap();
+        g.up = Some(up);
+        g.frac = 1.0;
+        g.phase = "Готово".into();
+        g.running = false;
+        g.clone()
+    };
+    history_add(&res);
+}
+
+// ---------------------------------------------------------------- история замеров
+
+fn history_path() -> std::path::PathBuf {
+    crate::util::data_dir().join("speedtests.json")
+}
+
+/// Замер из истории: (когда, загрузка, отдача, пинг, джиттер, пинг под нагрузкой, город)
+#[derive(Clone)]
+pub struct SpeedRecord {
+    pub when: String,
+    pub down: f64,
+    pub up: f64,
+    pub ping: f64,
+    pub jitter: f64,
+    pub loaded: Option<f64>,
+    pub colo: String,
+}
+
+pub fn history() -> Vec<SpeedRecord> {
+    let v = crate::store::load_json(&history_path());
+    v.as_array().into_iter().flatten().filter_map(|r| Some(SpeedRecord {
+        when: r["when"].as_str()?.to_string(),
+        down: r["down"].as_f64()?,
+        up: r["up"].as_f64().unwrap_or(0.0),
+        ping: r["ping"].as_f64().unwrap_or(0.0),
+        jitter: r["jitter"].as_f64().unwrap_or(0.0),
+        loaded: r["loaded"].as_f64(),
+        colo: r["colo"].as_str().unwrap_or("").to_string(),
+    })).collect()
+}
+
+fn history_add(t: &SpeedTest) {
+    let mut v = match crate::store::load_json(&history_path()) {
+        serde_json::Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    v.push(serde_json::json!({
+        "when": crate::util::now_string(), "down": t.down.unwrap_or(0.0), "up": t.up.unwrap_or(0.0),
+        "ping": t.ping.unwrap_or(0.0), "jitter": t.jitter.unwrap_or(0.0), "loaded": t.loaded, "colo": t.colo,
+    }));
+    let n = v.len();
+    if n > 100 {
+        v.drain(..n - 100);
     }
-    let mut g = st.lock().unwrap();
-    g.up = Some(sent.load(Ordering::Relaxed) as f64 * 8.0 / t0.elapsed().as_secs_f64().max(0.01) / 1e6);
-    g.phase = "Готово".into();
-    g.running = false;
+    crate::store::save_json(&history_path(), &serde_json::Value::Array(v));
+}
+
+pub fn history_clear() {
+    let _ = std::fs::remove_file(history_path());
 }

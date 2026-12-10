@@ -336,6 +336,9 @@ fn open_window() {
     let mut first = true;
     let mut capturing: Option<usize> = None;
     let hwnd = ui::open_ex("Translate Desk", 620.0, 1000, false, Box::new(move |u| {
+        if take_keys() {
+            tab = 2;
+        }
         let mut j = JOB.lock().unwrap().clone();
         if first || j.fresh {
             u.set_edit(201, &j.src);

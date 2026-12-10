@@ -20,11 +20,15 @@ const SESSION: &str = "NetMeterApps";
 
 /// pid -> (принято, отправлено) с прошлого сбора
 static ACC: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
+/// (UDP?, локальный порт) -> pid: узнаём по отправке. Windows у многих UDP-пакетов на приёме
+/// (игры: GTA 5 / RAGE MP, звонки) пишет вместо программы «систему» — по порту находим настоящую.
+static PORTS: Mutex<Option<HashMap<(bool, u16), u32>>> = Mutex::new(None);
 
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let r = &*rec;
     let id = r.EventHeader.EventDescriptor.Id;
     // 10/11 TCP v4 отправка/приём, 26/27 TCP v6, 42/43 UDP v4, 58/59 UDP v6
+    let udp = matches!(id, 42 | 43 | 58 | 59);
     let (recv, v6) = match id {
         10 | 42 => (false, false),
         11 | 43 => (true, false),
@@ -37,7 +41,38 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         return;
     }
     let b = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
-    let pid = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let mut pid = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    // порты: после двух адресов — порт получателя и порт отправителя
+    let po = if v6 { 40 } else { 16 };
+    let ports = if b.len() >= po + 4 {
+        Some((u16::from_be_bytes([b[po], b[po + 1]]), u16::from_be_bytes([b[po + 2], b[po + 3]])))
+    } else {
+        None
+    };
+    let sys = |p: u32| p == 0 || p == 4;
+    if !recv {
+        // отправка идёт из самой программы — если в данных «система», берём процесс из заголовка
+        if sys(pid) && !sys(r.EventHeader.ProcessId) {
+            pid = r.EventHeader.ProcessId;
+        }
+        if let (Some((_, sport)), false) = (ports, sys(pid)) {
+            if let Ok(mut g) = PORTS.lock() {
+                let m = g.get_or_insert_with(HashMap::new);
+                if m.len() > 20000 {
+                    m.clear();
+                }
+                m.insert((udp, sport), pid);
+            }
+        }
+    } else if sys(pid) {
+        if let (Some((dport, sport)), Ok(g)) = (ports, PORTS.lock()) {
+            if let Some(m) = g.as_ref() {
+                if let Some(p) = m.get(&(udp, dport)).or_else(|| m.get(&(udp, sport))) {
+                    pid = *p;
+                }
+            }
+        }
+    }
     let size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
     // локальный трафик внутри ПК (127.0.0.1, ::1) — не интернет
     let loopback = if v6 {
@@ -94,7 +129,7 @@ fn start() -> Result<(), String> {
         if e != 0 {
             return Err(if e == 5 { "нужен запуск от имени администратора".into() } else { format!("ETW {e}") });
         }
-        let e = EnableTraceEx2(h, &KERNEL_NETWORK, 1, 4, 0x30 /* IPv4 | IPv6 */, 0, 0, std::ptr::null());
+        let e = EnableTraceEx2(h, &KERNEL_NETWORK, 1, 5, 0x30 /* IPv4 | IPv6 */, 0, 0, std::ptr::null());
         if e != 0 {
             stop();
             return Err(format!("ETW {e}"));
@@ -255,23 +290,54 @@ pub fn open_window() {
 }
 
 /// Содержимое «Трафик по программам». false — данных сейчас нет (кадр пропущен).
+/// Как упорядочить список программ (запоминается, пока NetMeter открыт).
+static SORT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Порог: показывать программы от … (0 — все от 100 КБ)
+static MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
     let period_v = *period;
     {
-        let Some((rows, status, total)) = with_app(|a| {
+        let Some((mut rows, status, total)) = with_app(|a| {
             let d = today();
             let (day, yest, ym) = (d.iso(), crate::stats::add_days_pub(d, -1).iso(), d.ym());
-            let pred = |k: &str| match period_v { 0 => k == day, 1 => k == yest, _ => k.starts_with(&ym) };
+            let week: Vec<String> = (0..7).map(|i| crate::stats::add_days_pub(d, -i).iso()).collect();
+            let pred = |k: &str| match period_v {
+                0 => k == day,
+                1 => k == yest,
+                2 => week.iter().any(|w| w == k),
+                _ => k.starts_with(&ym),
+            };
             let rows = a.apps_sum(&pred);
             let total = match period_v {
                 0 => a.usage.day_total(&day),
                 1 => a.usage.day_total(&yest),
+                2 => week.iter().map(|w| a.usage.day_total(w)).sum(),
                 _ => a.usage.month_total(&ym),
             };
             (rows, a.apps.status.clone(), total)
         }) else { u.skip(); return false };
-        if let Some(i) = u.choice(&["Сегодня", "Вчера", "Этот месяц"], Some(period_v)) {
+        if let Some(i) = u.choice(&["Сегодня", "Вчера", "7 дней", "Этот месяц"], Some(period_v)) {
             *period = i;
+        }
+        u.gap(6.0);
+        let sort = SORT.load(Relaxed);
+        if let Some(i) = u.choice(&["Больше всего", "Меньше всего", "Больше скачали", "Больше отдали", "По имени"], Some(sort)) {
+            SORT.store(i, Relaxed);
+        }
+        u.gap(6.0);
+        let min_i = MIN.load(Relaxed);
+        if let Some(i) = u.choice(&["Все", "от 10 МБ", "от 100 МБ", "от 1 ГБ"], Some(min_i)) {
+            MIN.store(i, Relaxed);
+        }
+        let min_b = [100.0 * 1024.0, 10.0 * 1048576.0, 100.0 * 1048576.0, 1073741824.0][MIN.load(Relaxed).min(3)];
+        match SORT.load(Relaxed) {
+            1 => rows.sort_by(|a, b| (a.1 + a.2).partial_cmp(&(b.1 + b.2)).unwrap()),
+            2 => rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap()),
+            3 => rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap()),
+            4 => rows.sort_by_key(|r| pretty(&r.0).to_lowercase()),
+            _ => {}
         }
         u.gap(8.0);
         if !status.is_empty() {
@@ -284,7 +350,13 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
         }
         // все программы, у кого набралось хоть 100 КБ — без непонятной строки «остальное»
         let _ = sum;
-        for (name, rx, tx) in rows.iter().filter(|r| r.1 + r.2 >= 100.0 * 1024.0) {
+        let shown: Vec<&(String, f64, f64)> = rows.iter().filter(|r| r.1 + r.2 >= min_b).collect();
+        if !rows.is_empty() {
+            u.gap(4.0);
+            u.text(&format!("Программ: {}  ·  всего за период: {}", shown.len(), fmt_size(total)), ui::DIM);
+            u.gap(4.0);
+        }
+        for (name, rx, tx) in shown.into_iter().map(|r| (&r.0, &r.1, &r.2)) {
             let share = if total > 0.0 { format!("   {:.0}%", (100.0 * (rx + tx) / total).min(100.0)) } else { String::new() };
             u.list_row(&pretty(name), &format!("↓ {}   ↑ {}{share}", fmt_size(*rx), fmt_size(*tx)), ui::FG, false);
         }

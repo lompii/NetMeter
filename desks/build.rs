@@ -48,4 +48,6 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rustc-link-arg-bin=ReplayDesk={}", compile("ReplayDesk", "Replay Desk", &out).display());
     println!("cargo:rustc-link-arg-bin=TranslateDesk={}", compile("TranslateDesk", "Translate Desk", &out).display());
+    println!("cargo:rustc-link-arg-bin=BoostDesk={}", compile("BoostDesk", "Boost Desk", &out).display());
+    println!("cargo:rustc-link-arg-bin=SoundDesk={}", compile("SoundDesk", "Sound Desk", &out).display());
 }

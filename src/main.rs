@@ -24,6 +24,7 @@ mod zapret;
 mod extras;
 mod hw;
 mod lan;
+mod speedwin;
 mod oui;
 mod settings;
 mod banner;
@@ -1286,7 +1287,7 @@ impl App {
             }
             ID_STATS => self.open_stats(),
             ID_SPEEDTEST => {
-                self.open_stats();
+                speedwin::open_window();
                 self.start_speedtest();
             }
             ID_FINDGAME | ID_ADD_CUSTOM | ID_CALIBRATE | ID_LIMIT_CUSTOM | ID_OV_KEYS => self.post_form(id),

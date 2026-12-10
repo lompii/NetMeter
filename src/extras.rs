@@ -19,6 +19,8 @@ pub struct Extra {
 pub const ZAPRET: Extra = Extra { key: "zapret", name: "ZapretDesk", title: "Zapret Desk" };
 pub const REPLAY: Extra = Extra { key: "replay", name: "ReplayDesk", title: "Replay Desk" };
 pub const TRANSLATE: Extra = Extra { key: "translate", name: "TranslateDesk", title: "Translate Desk" };
+pub const BOOST: Extra = Extra { key: "boost", name: "BoostDesk", title: "Boost Desk" };
+pub const SOUND: Extra = Extra { key: "sound", name: "SoundDesk", title: "Sound Desk" };
 
 impl Extra {
     pub fn exe(&self) -> String {
@@ -468,4 +470,85 @@ pub fn page(u: &mut ui::Ui, e: &'static Extra, about: &[&str], saved: &str) -> O
     };
     u.text(&vtxt, ui::DIM);
     Some(path)
+}
+
+// ---------------------------------------------------------------- горячие клавиши программ
+
+const MOD_ALT: u64 = 1;
+const MOD_CTRL: u64 = 2;
+const MOD_SHIFT: u64 = 4;
+const MOD_WIN: u64 = 8;
+
+fn vk_name(vk: u64) -> String {
+    match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6f),
+        0x30..=0x39 | 0x41..=0x5a => (vk as u8 as char).to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x20 => "Пробел".into(),
+        0x2c => "PrintScreen".into(),
+        0x13 => "Pause".into(),
+        0x91 => "ScrollLock".into(),
+        0x2d => "Insert".into(),
+        0x2e => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0xbb => "+".into(),
+        0xbd => "-".into(),
+        0x6b => "Num +".into(),
+        0x6d => "Num -".into(),
+        0xc0 => "`".into(),
+        _ => format!("#{vk}"),
+    }
+}
+
+fn hk_name(mods: u64, vk: u64) -> String {
+    let mut s = String::new();
+    for (m, n) in [(MOD_CTRL, "Ctrl + "), (MOD_ALT, "Alt + "), (MOD_SHIFT, "Shift + "), (MOD_WIN, "Win + ")] {
+        if mods & m != 0 {
+            s.push_str(n);
+        }
+    }
+    s + &vk_name(vk)
+}
+
+/// Горячие клавиши программы — как они сейчас заданы в ней самой, и кнопка «Изменить»:
+/// откроет программу сразу на её горячих клавишах (там нажимаешь строку и новое сочетание).
+/// `list`: (ключ в настройках программы, клавиша по умолчанию с Ctrl+Alt, что делает).
+pub fn hotkeys(u: &mut ui::Ui, e: &Extra, path: &std::path::Path, list: &[(&str, u64, &str)]) {
+    let cfg = std::env::var("LOCALAPPDATA").ok()
+        .map(|l| PathBuf::from(l).join(e.name).join("data").join("settings.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_default();
+    u.section("Горячие клавиши");
+    let mut open = false;
+    for (key, def, what) in list {
+        let v = &cfg[*key];
+        let name = match (v["m"].as_u64(), v["k"].as_u64()) {
+            (Some(m), Some(k)) if k > 0 => hk_name(m, k),
+            _ => hk_name(MOD_CTRL | MOD_ALT, *def),
+        };
+        if u.list_row(&name, what, ui::FG, false) {
+            open = true;
+        }
+    }
+    u.gap(6.0);
+    if u.button("Изменить клавиши", false) {
+        open = true;
+    }
+    u.gap(2.0);
+    u.text("Откроется сама программа на списке клавиш: нажми строку и новое сочетание (Esc — отмена).", ui::DIM);
+    if open {
+        unsafe {
+            windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), crate::util::w("open").as_ptr(),
+                crate::util::w(&path.display().to_string()).as_ptr(), crate::util::w("--keys").as_ptr(),
+                std::ptr::null(), 1);
+        }
+    }
 }

@@ -78,10 +78,10 @@ pub fn set_palette(bg: u32, card: u32, btn: u32, icon: u16) {
 fn bg() -> u32 {
     PAL.with(|p| p.get().0)
 }
-fn card() -> u32 {
+pub fn card() -> u32 {
     PAL.with(|p| p.get().1)
 }
-fn btn() -> u32 {
+pub fn btn() -> u32 {
     PAL.with(|p| p.get().2)
 }
 

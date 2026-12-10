@@ -956,6 +956,7 @@ pub(crate) fn on_click(hwnd: HWND, hit: Hit) {
             }
         }
         Hit::SpeedTest => {
+            crate::speedwin::open_window();
             with_app(|a| a.start_speedtest());
         }
         Hit::Units => {

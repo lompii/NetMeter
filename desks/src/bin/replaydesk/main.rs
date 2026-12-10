@@ -290,6 +290,9 @@ fn open_window(tab: usize) {
     let mut capturing: Option<usize> = None;
     let mut wins: Vec<String> = Vec::new();
     let hwnd = ui::open_ex("Replay Desk", 560.0, 500, false, Box::new(move |u| {
+        if take_keys() {
+            TAB.store(2, Ordering::Relaxed);
+        }
         let want = TAB.swap(-1, Ordering::Relaxed);
         if want >= 0 {
             tab = want as usize;

@@ -529,6 +529,10 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                     replay_body(u);
                     u.gap(12.0);
                     translate_body(u);
+                    u.gap(12.0);
+                    boost_body(u);
+                    u.gap(12.0);
+                    sound_body(u);
                 }
             }
             // ---------------- Система ----------------
@@ -704,14 +708,13 @@ pub(crate) fn replay_body(u: &mut ui::Ui) {
                  "Записывает и обычное видео любой длины: Ctrl+Alt+F10 — старт и стоп.",
                  "Кодирует видеокартой (NVIDIA, AMD, Intel), игре почти не мешает.",
                  "Клип можно залить в LomCloud и сразу получить ссылку."];
-    if crate::extras::page(u, &crate::extras::REPLAY, &about, "").is_some() {
+    if let Some(path) = crate::extras::page(u, &crate::extras::REPLAY, &about, "") {
         u.gap(12.0);
-        u.section("Горячие клавиши");
-        u.list_row("Ctrl + Alt + F8", "сохранить 30 секунд", ui::FG, false);
-        u.list_row("Ctrl + Alt + F9", "сохранить 60 секунд", ui::FG, false);
-        u.list_row("Ctrl + Alt + F10", "начать / остановить запись видео", ui::FG, false);
-        u.gap(2.0);
-        u.text("Сочетания можно поменять в самом Replay Desk → «Настройки».", ui::DIM);
+        crate::extras::hotkeys(u, &crate::extras::REPLAY, &path, &[
+            ("hk_30", 0x77, "сохранить 30 секунд"),
+            ("hk_60", 0x78, "сохранить 60 секунд"),
+            ("hk_rec", 0x79, "начать / остановить запись видео"),
+        ]);
         u.gap(12.0);
         u.section("На виджете");
         let mut v = with_app(|a| a.cfg.v.get("widget_rec").and_then(|v| v.as_bool()).unwrap_or(true)).unwrap_or(true);
@@ -722,6 +725,41 @@ pub(crate) fn replay_body(u: &mut ui::Ui) {
     }
 }
 
+/// Страница Boost Desk (игровой режим).
+pub(crate) fn boost_body(u: &mut ui::Ui) {
+    let about = ["Игровой режим одной кнопкой — или сам, когда запускаешь игру.",
+                 "Питание «Высокая производительность», без уведомлений и фоновой записи Xbox Game Bar.",
+                 "Закрывает выбранные программы (браузер, лаунчеры, торрент) и освобождает оперативную память.",
+                 "Может приостановить обновления Windows и дать игре высокий приоритет.",
+                 "Закрыл игру — всё возвращается как было, программы запускаются снова."];
+    if let Some(path) = crate::extras::page(u, &crate::extras::BOOST, &about, "") {
+        u.gap(12.0);
+        crate::extras::hotkeys(u, &crate::extras::BOOST, &path, &[("hk_toggle", 0x42, "игровой режим: вкл / выкл")]);
+        u.gap(6.0);
+        u.text("Что делать в игровом режиме и какие программы закрывать — в самом Boost Desk.", ui::DIM);
+    }
+}
+
+/// Страница Sound Desk (громкость программ горячими клавишами).
+pub(crate) fn sound_body(u: &mut ui::Ui) {
+    let about = ["Громкость каждой программы — не сворачивая игру: игру тише, Discord громче.",
+                 "Поверх игры появляется плашка с уровнем, как у громкости Windows.",
+                 "Микрофон выкл/вкл одной клавишей, наушники ⇄ колонки — другой.",
+                 "Микшер всех программ со звуком в одном окне."];
+    if let Some(path) = crate::extras::page(u, &crate::extras::SOUND, &about, "") {
+        u.gap(12.0);
+        crate::extras::hotkeys(u, &crate::extras::SOUND, &path, &[
+            ("hk_fg_up", 0x26, "активное окно (игра): громче"),
+            ("hk_fg_down", 0x28, "активное окно (игра): тише"),
+            ("hk_fg_mute", 0x4e, "активное окно: без звука / со звуком"),
+            ("hk_2_up", 0x21, "вторая программа: громче"),
+            ("hk_2_down", 0x22, "вторая программа: тише"),
+            ("hk_mic", 0x4d, "микрофон: выкл / вкл"),
+            ("hk_out", 0x4f, "переключить вывод (наушники ⇄ колонки)"),
+        ]);
+    }
+}
+
 /// Страница Translate Desk (перевод с экрана и из буфера обмена).
 pub(crate) fn translate_body(u: &mut ui::Ui) {
     let about = ["Выделяешь область экрана — программа распознаёт текст и переводит.",
@@ -729,13 +767,12 @@ pub(crate) fn translate_body(u: &mut ui::Ui) {
                  "Живой перевод: выбранная область (например, чат в игре) переводится сама каждые пару секунд.",
                  "Текст распознаётся на компьютере (OCR Windows), перевод — Google.",
                  "Перевод сразу копируется, последние переводы хранятся в истории."];
-    if crate::extras::page(u, &crate::extras::TRANSLATE, &about, "").is_some() {
+    if let Some(path) = crate::extras::page(u, &crate::extras::TRANSLATE, &about, "") {
         u.gap(12.0);
-        u.section("Горячие клавиши");
-        u.list_row("Ctrl + Alt + T", "перевести область экрана", ui::FG, false);
-        u.list_row("Ctrl + Alt + Y", "перевести скопированное", ui::FG, false);
-        u.list_row("Ctrl + Alt + L", "живой перевод области: вкл / выкл", ui::FG, false);
-        u.gap(2.0);
-        u.text("Сочетания можно поменять в самом Translate Desk → «Настройки».", ui::DIM);
+        crate::extras::hotkeys(u, &crate::extras::TRANSLATE, &path, &[
+            ("hk_area", 0x54, "перевести область экрана"),
+            ("hk_clip", 0x59, "перевести скопированное"),
+            ("hk_live", 0x4c, "живой перевод области: вкл / выкл"),
+        ]);
     }
 }

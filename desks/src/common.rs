@@ -22,14 +22,30 @@ pub const WM_WAKE: u32 = WM_APP + 2;
 // ------------------------------------------------------------------ одна копия программы
 
 /// true — мы первая копия. Иначе ищем окно уже запущенной и показываем его.
+/// Открыть окно сразу на горячих клавишах (запуск с `--keys`, например из NetMeter).
+static KEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Просили показать горячие клавиши? (сбрасывает просьбу)
+pub fn take_keys() -> bool {
+    KEYS.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Запущены с `--keys` — открыть окно на горячих клавишах.
+pub fn keys_arg() -> bool {
+    std::env::args().any(|a| a == "--keys")
+}
+
 pub fn single_instance(class: &str) -> bool {
+    if keys_arg() {
+        KEYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     unsafe {
         let name = w(&format!("Local\\{}-single", class));
         CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let h = FindWindowW(w(class).as_ptr(), std::ptr::null());
             if !h.is_null() {
-                PostMessageW(h, WM_TRAY, 0, WM_LBUTTONDBLCLK as isize);
+                PostMessageW(h, WM_TRAY, keys_arg() as usize, WM_LBUTTONDBLCLK as isize);
             }
             return false;
         }
@@ -181,7 +197,13 @@ pub fn key_name(vk: u16) -> String {
     match vk {
         0x70..=0x87 => format!("F{}", vk - 0x6f),
         0x30..=0x39 | 0x41..=0x5a => (vk as u8 as char).to_string(),
-        _ => format!("#{vk}"),
+        _ => unsafe {
+            // остальные клавиши — как их называет Windows (раскладка клавиатуры)
+            let sc = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
+            let mut buf = [0u16; 32];
+            let n = GetKeyNameTextW((sc << 16) as i32, buf.as_mut_ptr(), 32);
+            if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { format!("#{vk}") }
+        },
     }
 }
 
@@ -194,6 +216,9 @@ thread_local! {
 }
 
 unsafe extern "system" fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == WM_TRAY && wp == 1 {
+        KEYS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let r = HANDLER.with(|c| {
         // обработчик может открыть модальное меню — тогда сообщения приходят повторно; пропускаем
         let Ok(mut c) = c.try_borrow_mut() else { return None };
@@ -469,9 +494,23 @@ pub fn vk_name(vk: u16) -> String {
         0x24 => "Home".into(),
         0x23 => "End".into(),
         0x21 => "PageUp".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0xbb => "+".into(),
+        0xbd => "-".into(),
+        0x6b => "Num +".into(),
+        0x6d => "Num -".into(),
         0x22 => "PageDown".into(),
         0xc0 => "`".into(),
-        _ => format!("#{vk}"),
+        _ => unsafe {
+            // остальные клавиши — как их называет Windows (раскладка клавиатуры)
+            let sc = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC);
+            let mut buf = [0u16; 32];
+            let n = GetKeyNameTextW((sc << 16) as i32, buf.as_mut_ptr(), 32);
+            if n > 0 { String::from_utf16_lossy(&buf[..n as usize]) } else { format!("#{vk}") }
+        },
     }
 }
 
