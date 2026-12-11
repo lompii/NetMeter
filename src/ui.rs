@@ -57,6 +57,28 @@ struct Form {
     /// последний нарисованный кадр: показываем его, если новый кадр пропущен (данные заняты),
     /// иначе окно на миг пустеет — это и было «мигание» при наведении на пункты меню
     last: HBITMAP,
+    /// прокрутка: сколько пикселей содержимого ушло вверх (окно не выше экрана — остальное колёсиком)
+    scroll: i32,
+}
+
+/// Высота клиентской области окна.
+fn client_h(hwnd: HWND) -> i32 {
+    unsafe {
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        rc.bottom
+    }
+}
+
+/// Самая большая высота содержимого, при которой окно ещё помещается на экран.
+fn max_client_h(hwnd: HWND) -> i32 {
+    unsafe {
+        let mut wa: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as *mut _, 0);
+        let mut rc = RECT { left: 0, top: 0, right: 100, bottom: 100 };
+        AdjustWindowRectEx(&mut rc, GetWindowLongW(hwnd, GWL_STYLE) as u32, 0, GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
+        (wa.bottom - wa.top) - (rc.bottom - rc.top - 100)
+    }
 }
 
 thread_local! {
@@ -157,12 +179,12 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         let fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
         FORMS.with(|m| m.borrow_mut().insert(hwnd as isize, Form {
             ui: Some(ui), edits: HashMap::new(), fonts, hits: Vec::new(), width: cw, height: 0,
-            last: std::ptr::null_mut(),
+            last: std::ptr::null_mut(), scroll: 0,
         }));
         // первый проход — узнаём высоту, ставим окно по центру (на треть сверху)
         run(hwnd, None, None);
         let (cw, ch) = FORMS.with(|m| m.borrow().get(&(hwnd as isize)).map(|f| (f.width, f.height))).unwrap_or((cw, 100));
-        let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+        let mut rc = RECT { left: 0, top: 0, right: cw, bottom: ch.min(max_client_h(hwnd)) };
         AdjustWindowRectEx(&mut rc, style, 0, ex);
         let (ww, wh) = (rc.right - rc.left, rc.bottom - rc.top);
         // по центру рабочей области (без панели задач)
@@ -192,8 +214,11 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
     unsafe {
         let wdc = GetDC(hwnd);
         let height = form.height.max(1);
+        let view = client_h(hwnd).max(1);
         let mem = CreateCompatibleDC(wdc);
-        let bh = height.max(2000);
+        let bh = height.max(view).max(2000) + 400;
+        let sy = form.scroll;
+        let click = click.map(|(x, y)| (x, y + sy));
         let bmp = CreateCompatibleBitmap(wdc, form.width, bh);
         let old = SelectObject(mem, bmp);
         SetBkMode(mem, TRANSPARENT as i32);
@@ -202,7 +227,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         let mut ui = Ui {
             hwnd, dc: mem, f: form.fonts, sc, pad, x: pad, y: pad, width: form.width - 2 * pad,
             row: None, click, hits: Vec::new(), edits: std::mem::take(&mut form.edits), used: HashSet::new(),
-            skipped: false, min_y: 0,
+            skipped: false, min_y: 0, scroll: sy, view_h: view, to_top: false,
         };
         ui.fill(0, 0, form.width, bh, bg());
         keep = f(&mut ui);
@@ -211,7 +236,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             form.edits = std::mem::take(&mut ui.edits);
             if let (Some(dc), false) = (paint, form.last.is_null()) {
                 SelectObject(mem, form.last);
-                BitBlt(dc, 0, 0, form.width, height, mem, 0, 0, SRCCOPY);
+                BitBlt(dc, 0, 0, form.width, view, mem, 0, sy, SRCCOPY);
             }
             SelectObject(mem, old);
             DeleteObject(bmp);
@@ -227,6 +252,10 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             return;
         }
         let content_h = (ui.y + pad).max(ui.min_y);
+        if ui.to_top && form.scroll != 0 {
+            form.scroll = 0;
+            invalidate(hwnd);
+        }
         // поля ввода, которые в этот раз не понадобились, прячем
         for (id, e) in &ui.edits {
             if !ui.used.contains(id) {
@@ -236,7 +265,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         form.edits = std::mem::take(&mut ui.edits);
         form.hits = std::mem::take(&mut ui.hits);
         if let Some(dc) = paint {
-            BitBlt(dc, 0, 0, form.width, height, mem, 0, 0, SRCCOPY);
+            BitBlt(dc, 0, 0, form.width, view, mem, 0, sy, SRCCOPY);
         }
         SelectObject(mem, old);
         // кадр храним до следующего
@@ -250,7 +279,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
             let first = form.height == 0;
             form.height = content_h;
             if !first {
-                let mut rc = RECT { left: 0, top: 0, right: form.width, bottom: content_h };
+                let mut rc = RECT { left: 0, top: 0, right: form.width, bottom: content_h.min(max_client_h(hwnd)) };
                 AdjustWindowRectEx(&mut rc, GetWindowLongW(hwnd, GWL_STYLE) as u32, 0,
                                    GetWindowLongW(hwnd, GWL_EXSTYLE) as u32);
                 SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top,
@@ -261,6 +290,12 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
     }
     form.ui = Some(f);
     if unsafe { IsWindow(hwnd) } != 0 {
+        // прокрутка не дальше конца содержимого
+        let max = (form.height - client_h(hwnd)).max(0);
+        if form.scroll > max {
+            form.scroll = max;
+            invalidate(hwnd);
+        }
         FORMS.with(|m| m.borrow_mut().insert(key, form));
         if !keep {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
@@ -300,7 +335,8 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
                 let over = FORMS.with(|m| m.borrow().get(&(hwnd as isize)).map_or(false, |f| {
-                    f.hits.iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)
+                    let y = pt.y + f.scroll;
+                    f.hits.iter().any(|r| pt.x >= r.left && pt.x < r.right && y >= r.top && y < r.bottom)
                 }));
                 if over {
                     SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
@@ -332,6 +368,25 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
             let moved = MOUSE.with(|m| m.borrow_mut().insert(hwnd as isize, (x, y))) != Some((x, y));
             if moved {
+                invalidate(hwnd);
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // колёсико: прокрутка, если содержимое не помещается в окно
+            let delta = ((wp >> 16) & 0xffff) as i16 as i32;
+            let step = (60.0 * scale()) as i32;
+            let ch = client_h(hwnd);
+            let changed = FORMS.with(|m| {
+                let mut m = m.borrow_mut();
+                let Some(f) = m.get_mut(&(hwnd as isize)) else { return false };
+                let max = (f.height - ch).max(0);
+                let ns = (f.scroll - delta * step / 120).clamp(0, max);
+                let ch = ns != f.scroll;
+                f.scroll = ns;
+                ch
+            });
+            if changed {
                 invalidate(hwnd);
             }
             0
@@ -390,6 +445,11 @@ pub struct Ui {
     skipped: bool,
     /// окно не ниже этой высоты (боковое меню вкладок)
     min_y: i32,
+    /// прокрутка содержимого и видимая высота окна
+    scroll: i32,
+    view_h: i32,
+    /// вернуть прокрутку наверх (сменили страницу)
+    to_top: bool,
 }
 
 impl Ui {
@@ -593,6 +653,21 @@ impl Ui {
         hit
     }
 
+    /// Сколько содержимого прокручено вверх (рисуем всё как есть — окно само показывает нужную часть).
+    pub fn scroll(&self) -> i32 {
+        self.scroll
+    }
+
+    /// Вернуть прокрутку наверх (после смены страницы).
+    pub fn scroll_top(&mut self) {
+        self.to_top = true;
+    }
+
+    /// Видимая высота окна.
+    pub fn view_h(&self) -> i32 {
+        self.view_h
+    }
+
     /// Где мышь (координаты окна), если она над этим окном.
     pub fn mouse(&self) -> Option<(i32, i32)> {
         // Где курсор — по его положению и размерам окна, без «какое окно под курсором» и без
@@ -607,7 +682,7 @@ impl Ui {
             ScreenToClient(self.hwnd, &mut pt);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(self.hwnd, &mut rc);
-            (pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom).then_some((pt.x, pt.y))
+            (pt.x >= 0 && pt.y >= 0 && pt.x < rc.right && pt.y < rc.bottom).then_some((pt.x, pt.y + self.scroll))
         }
     }
 
@@ -811,7 +886,7 @@ impl Ui {
                     e
                 }
             };
-            let (ex, ey, ew, eh) = (x + self.s(6.0), y + (h - th) / 2, ew_ - self.s(12.0), th);
+            let (ex, ey, ew, eh) = (x + self.s(6.0), y + (h - th) / 2 - self.scroll, ew_ - self.s(12.0), th);
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(e, &mut r);
             let mut p = POINT { x: r.left, y: r.top };

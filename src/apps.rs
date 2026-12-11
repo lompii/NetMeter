@@ -302,6 +302,8 @@ pub fn open_window() {
 }
 
 /// Содержимое «Трафик по программам». false — данных сейчас нет (кадр пропущен).
+const UNKNOWN: &str = "Не определено";
+
 /// Больше → меньше (false) или меньше → больше (true). Запоминается, пока NetMeter открыт.
 static LEAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -351,9 +353,15 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
             None => merged.push((p, rx, tx)),
         }
     }
-    merged.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap());
     rows = merged;
     rows.retain(|r| r.1 + r.2 >= 100.0 * 1024.0);
+    // то, что Windows не привязала к программе, — тоже строкой, чтобы всё сходилось с «Всего»
+    let known: f64 = rows.iter().map(|r| r.1 + r.2).sum();
+    let unknown = (all_rx + all_tx) - known;
+    if unknown >= 1048576.0 {
+        rows.push((UNKNOWN.to_string(), unknown, 0.0));
+    }
+    rows.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap());
     let sum: f64 = rows.iter().map(|r| r.1 + r.2).sum();
     let top = rows.iter().map(|r| r.1 + r.2).fold(0.0, f64::max);
     if LEAST.load(Relaxed) {
@@ -378,12 +386,9 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
         let p = if pct >= 1.0 { format!("{pct:.0}%") } else { "<1%".to_string() };
         u.bar_row(name, &fmt_size(t), &p, t / top.max(1.0));
     }
-    // часть трафика Windows не привязывает к программе (или NetMeter был закрыт) — показываем честно, одной строкой
-    let unknown = all - sum;
-    if unknown >= 1048576.0 && unknown / all.max(1.0) >= 0.02 {
+    if rows.iter().any(|r| r.0 == UNKNOWN) {
         u.gap(6.0);
-        u.text(&format!("Ещё {} ({:.0}%) — без программы: Windows не указала, чей это трафик, или NetMeter был закрыт.",
-                        fmt_size(unknown), 100.0 * unknown / all), ui::DIM);
+        u.text(&format!("«{UNKNOWN}» — Windows не сказала, чей это трафик, или NetMeter в это время был закрыт."), ui::DIM);
     }
     true
 }

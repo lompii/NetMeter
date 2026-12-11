@@ -99,10 +99,6 @@ pub fn create(page: usize) {
     let mut lan = crate::lan::LanPage::default();
     let mut banner: Option<crate::banner::Banner> = None;
     let mut last_h = 0i32;
-    // подсветка пунктов меню при наведении (0…1) и когда кадр был в прошлый раз
-    let mut glow = vec![0.0f64; PAGES.len() + 1];
-    let mut glow_t = std::time::Instant::now();
-    // какой таймер перерисовки сейчас стоит (меняем, только когда нужен другой)
     let mut cur_tick = if festive { 80 } else { 1000 };
     let base_tick = if festive { 80 } else { 1000 };
     let sc0 = ui::scale();
@@ -117,53 +113,29 @@ pub fn create(page: usize) {
         let s = |v: f64| (v * sc).round() as i32;
         let (fw, pad) = (u.form_w(), u.pad());
         let ban = if festive { s(56.0) } else { 0 };
-        if festive {
-            let b = banner.get_or_insert_with(|| crate::banner::Banner::new(theme_key, fw, ban, sc).styled(crate::style::get().key, win_bg));
-            b.tick();
-            u.canvas::<()>(|dc| {
-                b.draw(dc);
-                Vec::new()
-            });
-        }
+        // прокрутка: шапка и меню слева стоят на месте, крутится только страница справа
+        let sy = u.scroll();
+        let vh = u.view_h();
         let side = s(200.0);
         let Some((ow, oh)) = with_app(|a| a.overview_size()) else { u.skip(); return true };
         let nav_min = s(150.0) + PAGES.len() as i32 * s(38.0) + s(110.0);
-        let nav_h = nav_min.max(oh + 2 * pad).max(last_h - ban);
-        // наведение: какой пункт под мышью — тот плавно загорается, остальные гаснут
-        let ih = s(34.0);
-        let top0 = ban + s(18.0) + s(44.0);
-        let hover = u.mouse().and_then(|(mx, my)| {
-            if mx < s(10.0) || mx >= side - s(10.0) {
-                return None;
-            }
-            let i = (my - top0).div_euclid(ih + s(4.0));
-            if my >= top0 && (i as usize) < PAGES.len() && (my - top0) % (ih + s(4.0)) < ih {
-                return Some(i as usize);
-            }
-            let ey = ban + nav_h - s(48.0);
-            (my >= ey && my < ey + ih).then_some(PAGES.len())
-        });
-        let dt = glow_t.elapsed().as_secs_f64().min(0.1);
-        glow_t = std::time::Instant::now();
-        let mut moving = false;
-        for (i, g) in glow.iter_mut().enumerate() {
-            let target = if hover == Some(i) { 1.0 } else { 0.0 };
-            let speed = if target > *g { 9.0 } else { 5.0 }; // загорается быстро, гаснет мягче
-            let ng = if target > *g { (*g + speed * dt).min(1.0) } else { (*g - speed * dt).max(0.0) };
-            if (ng - target).abs() > 0.001 {
-                moving = true;
-            }
-            *g = ng;
-        }
-        // сколько ждать до следующего кадра: анимация подсветки — 16 мс, страницы с прогрессом — 150–200 мс
-        let mut want = if moving { 16 } else { base_tick };
-        let gl = glow.clone();
-        let Some(nav_hit) = with_app(|a| u.canvas(|dc| a.side_nav_into(dc, 0, ban, side, nav_h, page, &PAGES, &gl))) else {
+        let _ = (oh, last_h);
+        // меню — на всю видимую высоту окна (и не короче, чем нужно пунктам)
+        let nav_h = nav_min.max(vh - ban);
+        let nav_y = ban + sy;
+        let mut want = base_tick;
+        let mouse = u.mouse();
+        let Some(nav_hit) = with_app(|a| {
+            u.canvas(|dc| a.side_nav_into(dc, 0, nav_y, side, nav_h, page, &PAGES, mouse))
+        }) else {
             u.skip();
             return true;
         };
         match nav_hit {
-            Some(Hit::Nav(i)) => page = i as usize,
+            Some(Hit::Nav(i)) => {
+                page = i as usize;
+                u.scroll_top();
+            }
             Some(Hit::CloseApp) => crate::stats::on_click(u.hwnd, Hit::CloseApp),
             _ => {}
         }
@@ -234,7 +206,29 @@ pub fn create(page: usize) {
             u.set_tick(want);
         }
         last_h = u.pos().1 + pad;
-        u.set_min_h(ban + nav_h);
+        u.set_min_h(ban + nav_min);
+        // шапка — поверх всего, вверху видимой части
+        if festive {
+            let b = banner.get_or_insert_with(|| crate::banner::Banner::new(theme_key, fw, ban, sc).styled(crate::style::get().key, win_bg));
+            b.tick();
+            u.canvas::<()>(|dc| unsafe {
+                use windows_sys::Win32::Graphics::Gdi::*;
+                if sy == 0 {
+                    b.draw(dc);
+                } else {
+                    // рисуем шапку отдельно и ставим вверх видимой части
+                    let mem = CreateCompatibleDC(dc);
+                    let bmp = CreateCompatibleBitmap(dc, fw, ban);
+                    let old = SelectObject(mem, bmp);
+                    b.draw(mem);
+                    BitBlt(dc, 0, sy, fw, ban, mem, 0, 0, SRCCOPY);
+                    SelectObject(mem, old);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                }
+                Vec::new()
+            });
+        }
         if reopen {
             // сменился интерфейс — окно заново, уже с новыми шрифтами (или старое окно настроек)
             WIN.store(0, Ordering::Relaxed);

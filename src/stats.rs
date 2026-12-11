@@ -1565,7 +1565,7 @@ impl App {
     }
 
     /// Боковое меню главного окна: логотип, страницы, версия, выход.
-    pub fn side_nav_into(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str], glow: &[f64]) -> Vec<(RECT, Hit)> {
+    pub fn side_nav_into(&self, dc: HDC, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str], mouse: Option<(i32, i32)>) -> Vec<(RECT, Hit)> {
         DASH_FONTS.with(|f| {
             let mut f = f.borrow_mut();
             let key = (crate::style::get().key, (self.scale * 100.0) as i32);
@@ -1574,25 +1574,25 @@ impl App {
             }
             let p = Pen { dc, fonts: &f.as_ref().unwrap().1 };
             unsafe { SetBkMode(dc, TRANSPARENT as i32) };
-            self.draw_side_nav(&p, x, y, w, h, sel, pages, glow)
+            self.draw_side_nav(&p, x, y, w, h, sel, pages, mouse)
         })
     }
 
-    /// `glow[i]` — подсветка пункта при наведении (0…1, последний элемент — «Закрыть NetMeter»).
-    fn draw_side_nav(&self, p: &Pen, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str], glow: &[f64]) -> Vec<(RECT, Hit)> {
+    fn draw_side_nav(&self, p: &Pen, x: i32, y: i32, w: i32, h: i32, sel: usize, pages: &[&str], mouse: Option<(i32, i32)>) -> Vec<(RECT, Hit)> {
         let s = |v: f64| self.s(v);
         let st = crate::style::get();
         let th = self.wt();
         let light = crate::theme::light();
         let mut hits = Vec::new();
         // белое «загорание» при наведении: фон светлеет, рамка и текст — к белому
-        let lit = |rc: &RECT, g: f64, bg: u32| {
-            if g <= 0.01 {
-                return;
-            }
-            let (to, k) = if light { (0x000000, 0.07) } else { (0xffffff, 0.13) };
+        let hot = if light { 0x000000 } else { 0xffffff };
+        let hovered = |rc: &RECT| {
+            mouse.is_some_and(|(x, y)| x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom)
+        };
+        let lit = |rc: &RECT, bg: u32| {
+            let strength = if light { 0.07 } else { 0.13 };
             let r = if st.key == "hud" || st.key == "terminal" { 0 } else if st.key == "neon" { s(3.0) } else { s(7.0) };
-            rrect(p.dc, rc.left, rc.top, rc.right, rc.bottom, r, Some(mix(bg, to, k * g)), Some(mix(bg, to, 0.45 * g)));
+            rrect(p.dc, rc.left, rc.top, rc.right, rc.bottom, r, Some(mix(bg, hot, strength)), Some(mix(bg, hot, 0.45)));
         };
         let nav_bg = if light { mix(th.bg, 0x000000, 0.04) } else { mix(th.bg, 0x000000, 0.3) };
         p.fill(x, y, x + w, y + h, nav_bg);
@@ -1622,9 +1622,9 @@ impl App {
                 "hud" => crate::i18n::tr(t).to_uppercase(),
                 _ => crate::i18n::tr(t).into_owned(),
             };
-            let g = glow.get(i).copied().unwrap_or(0.0);
-            if !on {
-                lit(&rc, g, nav_bg);
+            let hover = hovered(&rc);
+            if !on && hover {
+                lit(&rc, nav_bg);
             }
             if on {
                 match st.key {
@@ -1636,8 +1636,7 @@ impl App {
                     }
                 }
             }
-            let hot = if light { 0x000000 } else { 0xffffff };
-            let col = if on { if st.key == "hud" { 0x111316 } else if st.key == "neon" { if light { 0x8c0b70 } else { 0xffe0f6 } } else { FG } } else { mix(DIM, hot, g) };
+            let col = if on { if st.key == "hud" { 0x111316 } else if st.key == "neon" { if light { 0x8c0b70 } else { 0xffe0f6 } } else { FG } } else if hover { hot } else { DIM };
             p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &label, if on { F::Bold } else { F::Norm }, col, 0);
             hits.push((rc, Hit::Nav(i as u8)));
             yy += ih + s(4.0);
@@ -1649,9 +1648,11 @@ impl App {
             "terminal" => format!("q {}", crate::i18n::tr("Закрыть NetMeter").to_lowercase()),
             _ => crate::i18n::tr("Закрыть NetMeter").into_owned(),
         };
-        let g = glow.get(pages.len()).copied().unwrap_or(0.0);
-        lit(&rc, g, nav_bg);
-        p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &ex, F::Norm, mix(DIM, if light { 0x000000 } else { 0xffffff }, g), 0);
+        let hover = hovered(&rc);
+        if hover {
+            lit(&rc, nav_bg);
+        }
+        p.text(rc.left + s(16.0), rc.top + (ih - p.line_h(F::Norm)) / 2, &ex, F::Norm, if hover { hot } else { DIM }, 0);
         hits.push((rc, Hit::CloseApp));
         p.text(rc.left + s(16.0), ey - s(20.0), &format!("{} {}", crate::i18n::tr("версия"), crate::update::short(crate::update::CURRENT)), F::Small, DIM, 0);
         hits
