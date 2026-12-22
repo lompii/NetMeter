@@ -32,13 +32,13 @@ pub struct Status {
     pub saving: bool,
     pub saved_secs: u32,
     pub last_clip: Option<PathBuf>,
-    pub ffmpeg: Option<PathBuf>,
+    pub available: Vec<&'static str>,
     pub probing: bool,
 }
 
 pub static STATUS: Mutex<Status> = Mutex::new(Status {
     running: false, since: None, encoder: String::new(), error: String::new(), saving: false, saved_secs: 0, last_clip: None,
-    ffmpeg: None, probing: false,
+    available: Vec::new(), probing: false,
 });
 
 struct Rec {
@@ -265,48 +265,100 @@ pub fn kill_leftovers() {
 
 // ------------------------------------------------------------------ видеокарта
 
-/// Какой кодировщик работает на этом ПК: NVIDIA → AMD → Intel → процессор.
-pub fn probe(ff: PathBuf) {
-    {
-        let mut s = STATUS.lock().unwrap();
-        if s.probing {
-            return;
-        }
-        s.probing = true;
-        s.ffmpeg = Some(ff.clone());
-    }
-    std::thread::spawn(move || {
-        let mut found = "libx264";
-        for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
-            let ok = ffmpeg_cmd(&ff)
-                .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=size=640x360:rate=30",
-                       "-frames:v", "5", "-c:v", enc, "-f", "null", "-"])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                .status().map_or(false, |s| s.success());
-            if ok {
-                found = enc;
-                break;
-            }
-        }
-        let mut s = STATUS.lock().unwrap();
-        s.encoder = found.into();
-        s.probing = false;
-    });
-}
+pub const AUTO: &str = "auto";
+// Порядок важен для ноутбуков, где экран подключён к Intel, а NVENC доступен отдельно.
+const ENCODERS: [&str; 4] = ["h264_nvenc", "h264_amf", "h264_qsv", "libx264"];
+static START: Mutex<()> = Mutex::new(());
 
 pub fn encoder_label(e: &str) -> &'static str {
     match e {
-        "h264_nvenc" => "видеокарта NVIDIA (NVENC)",
-        "h264_amf" => "видеокарта AMD",
-        "h264_qsv" => "видеокарта Intel",
-        "libx264" => "процессор",
-        _ => "проверяю видеокарту…",
+        "h264_nvenc" => "NVIDIA NVENC",
+        "h264_amf" => "AMD AMF",
+        "h264_qsv" => "Intel Quick Sync",
+        "libx264" => "Процессор (x264)",
+        _ => "Авто",
     }
+}
+
+pub fn preference() -> &'static str {
+    let requested = cfg_s("video_encoder");
+    ENCODERS.into_iter().find(|&e| e == requested).unwrap_or(AUTO)
+}
+
+pub fn select_encoder(available: &[&'static str], wanted: &str) -> Option<&'static str> {
+    ENCODERS.into_iter().find(|&e| available.contains(&e) && (wanted == AUTO || wanted == e))
+}
+
+fn codec_args(enc: &str, q: u32) -> Vec<String> {
+    let mut a = Vec::new();
+    let qs = q.to_string();
+    match enc {
+        "h264_nvenc" => a.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", &qs, "-b:v", "0"].map(String::from)),
+        "h264_amf" => a.extend(["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", &qs, "-qp_p", &qs].map(String::from)),
+        "h264_qsv" => a.extend(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", &qs].map(String::from)),
+        _ => a.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", &qs].map(String::from)),
+    }
+    a
+}
+
+// Только тестовый цвет. Используем те же параметры H.264, что и для буфера.
+fn works(ff: &Path, enc: &str, size: &str, fps: i32, quality: u32) -> bool {
+    let src = format!("color=size={size}:rate={fps}");
+    let Ok(mut child) = ffmpeg_cmd(ff)
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", &src, "-frames:v", "5"])
+        .args(codec_args(enc, quality)).args(["-bf","0","-f","null","-"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(code)) => return code.success(),
+            Ok(None) if start.elapsed() < Duration::from_secs(8) => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn probe(ff: &Path) -> Vec<&'static str> {
+    STATUS.lock().unwrap().probing = true;
+    crate::wake(crate::EV_REDRAW);
+    let (w, h, fps, quality) = video_settings();
+    let size = if w > 0 { format!("{w}x{h}") } else { "1920x1080".to_owned() };
+    let available: Vec<_> = ENCODERS.into_iter().filter(|&e| works(ff, e, &size, fps, quality)).collect();
+    let mut s = STATUS.lock().unwrap();
+    s.available = available.clone();
+    s.probing = false;
+    drop(s);
+    crate::wake(crate::EV_REDRAW);
+    available
+}
+
+pub fn refresh(ff: PathBuf) {
+    std::thread::spawn(move || {
+        let _guard = START.lock().unwrap();
+        if !status().running { probe(&ff); }
+    });
+}
+
+fn video_settings() -> (i32, i32, i32, u32) {
+    let fps = if cfg_n("fps", 30.0) >= 60.0 { 60 } else { 30 };
+    let (w, h) = match cfg_n("res", 1.0) as i32 {
+        0 => (1280, 720),
+        2 => (0, 0),
+        _ => (1920, 1080),
+    };
+    let q = [30, 25, 20][(cfg_n("quality", 1.0) as usize).min(2)];
+    (w, h, fps, q)
 }
 
 // ------------------------------------------------------------------ запись
 
 pub fn start() {
+    let _guard = START.lock().unwrap();
+    if recording().is_some() || status().saving { return; }
     stop();
     // идёт склейка записи (в том числе только что остановленной) — подождать, иначе удалим её куски
     let t = Instant::now();
@@ -321,9 +373,17 @@ pub fn start() {
         set_err("Нет FFmpeg — скачай его на вкладке «Настройки».");
         return;
     };
-    let enc = {
-        let s = STATUS.lock().unwrap();
-        if s.encoder.is_empty() { "libx264".to_string() } else { s.encoder.clone() }
+    let available = probe(&ff);
+    let wanted = preference();
+    let Some(enc) = select_encoder(&available, wanted) else {
+        let message = if wanted == AUTO {
+            "FFmpeg не нашёл доступный кодировщик H.264.".to_owned()
+        } else {
+            format!("{} недоступен. Выбери другой кодировщик на вкладке «Запись».", encoder_label(wanted))
+        };
+        set_err(message);
+        crate::wake(crate::EV_ERROR);
+        return;
     };
     // чистый буфер
     let dir = buffer_dir();
@@ -332,14 +392,7 @@ pub fn start() {
             let _ = std::fs::remove_file(e.path());
         }
     }
-    let fps = if cfg_n("fps", 30.0) >= 60.0 { 60 } else { 30 };
-    let (w, h) = match cfg_n("res", 1.0) as i32 {
-        0 => (1280, 720),
-        2 => (0, 0),
-        _ => (1920, 1080),
-    };
-    // качество: 0 — меньше места, 1 — обычное, 2 — лучше
-    let q = [30, 25, 20][(cfg_n("quality", 1.0) as usize).min(2)];
+    let (w, h, fps, q) = video_settings();
     let sys = cfg_b("sys_audio", true);
     let mic = cfg_b("mic", false);
     let audio = sys || mic;
@@ -365,13 +418,7 @@ pub fn start() {
     vf.push_str("scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p");
     a.extend(["-map".into(), "0:v:0".into(), "-vf".into(), vf]);
     let g = (fps as f64 * SEG) as i32;
-    let qs = q.to_string();
-    match enc.as_str() {
-        "h264_nvenc" => a.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", &qs, "-b:v", "0"].map(String::from)),
-        "h264_amf" => a.extend(["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", &qs, "-qp_p", &qs].map(String::from)),
-        "h264_qsv" => a.extend(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", &qs].map(String::from)),
-        _ => a.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", &qs].map(String::from)),
-    }
+    a.extend(codec_args(enc, q));
     // ключевой кадр ровно раз в кусок — тогда клип режется точно и без перекодирования
     a.extend(["-g".into(), g.to_string(), "-bf".into(), "0".into(), "-force_key_frames".into(), format!("expr:gte(t,n_forced*{SEG})")]);
     if audio {
@@ -401,6 +448,7 @@ pub fn start() {
     *REC.lock().unwrap() = Some(Rec { child, run: run.clone(), audio: audio_h });
     {
         let mut s = STATUS.lock().unwrap();
+        s.encoder = enc.to_owned();
         s.running = true;
         s.since = Some(Instant::now());
         s.error.clear();
@@ -567,6 +615,7 @@ pub fn stop() {
     }
     {
         let mut s = STATUS.lock().unwrap();
+        s.encoder.clear();
         s.running = false;
         s.since = None;
     }
@@ -771,7 +820,7 @@ pub fn download_ffmpeg() {
             Ok(p) => {
                 d.stage = "Готово".into();
                 drop(d);
-                probe(p);
+                refresh(p);
             }
             Err(e) => d.error = e,
         }
@@ -808,6 +857,28 @@ fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encoder_selection_on_hybrid_laptop() {
+        let both = ["h264_qsv", "libx264", "h264_nvenc"];
+        assert_eq!(select_encoder(&both, AUTO), Some("h264_nvenc"));
+        assert_eq!(select_encoder(&both, "h264_qsv"), Some("h264_qsv"));
+        assert_eq!(select_encoder(&both, "libx264"), Some("libx264"));
+        assert_eq!(select_encoder(&both, "h264_amf"), None);
+        assert_eq!(select_encoder(&both[..2], AUTO), Some("h264_qsv"));
+        assert_eq!(select_encoder(&both[..2], "h264_nvenc"), None);
+        assert_eq!(select_encoder(&[], AUTO), None);
+        assert_eq!(select_encoder(&["libx264"], AUTO), Some("libx264"));
+    }
+
+    #[test]
+    #[ignore = "Requires NM_FFMPEG and a working NVENC GPU"]
+    fn nvenc_synthetic_frames() {
+        let ff = PathBuf::from(std::env::var_os("NM_FFMPEG").unwrap());
+        let available: Vec<_> = ENCODERS.into_iter().filter(|&e| works(&ff,e,"1920x1080",60,25)).collect();
+        println!("Available H.264 encoders: {available:?}");
+        assert_eq!(select_encoder(&available,AUTO), Some("h264_nvenc"));
+    }
+
     #[test]
     fn boundaries_and_short_buffer() {
         let sections: Vec<_>=(0..80).map(|i| PathBuf::from(format!("chunk-{i:08}.mkv"))).collect();

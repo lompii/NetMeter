@@ -103,23 +103,14 @@ fn main() {
     tray_add(host, "Replay Desk");
     publish_state();
     let busy = register_all(host);
-    if let Some(ff) = engine::find_ffmpeg() {
-        engine::probe(ff);
-    }
-    // FFmpeg, оставшийся от прошлого запуска (старые версии), — закрыть, чтобы не писал экран зря
+    // Сначала завершаем старые процессы. Иначе очистка может прервать первую проверку NVENC.
     engine::kill_leftovers();
-    // буфер сразу при запуске — когда кодировщик найден
-    if cfg_b("auto_start_buffer", true) && engine::find_ffmpeg().is_some() {
-        std::thread::spawn(|| {
-            for _ in 0..50 {
-                if !engine::status().probing {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            engine::start();
-            wake(EV_REDRAW);
-        });
+    if let Some(ff) = engine::find_ffmpeg() {
+        if cfg_b("auto_start_buffer", true) {
+            start_buffer();
+        } else {
+            engine::refresh(ff);
+        }
     }
     if !busy.is_empty() {
         notify(host, "Replay Desk", &format!("{} заняты другой программой — смени их в «Настройках».", busy.join(", ")));
@@ -332,7 +323,9 @@ fn open_window(tab: usize) {
                 let desc = if let Some(t) = rec {
                     format!("{}  ·  {}", mmss(t),engine::encoder_label(&st.encoder))
                 } else if st.running {
-                    format!("Доступно {ready} из {long} с  ·  {}  ·  Захват продолжается при закрытом окне",engine::encoder_label(&st.encoder))
+                    format!("Доступно {ready} из {long} с  ·  Кодировщик — {}",engine::encoder_label(&st.encoder))
+                } else if st.probing {
+                    "Проверяю кодировщики видео…".to_owned()
                 } else {
                     "Включи буфер, чтобы сохранять последние секунды игры.".into()
                 };
@@ -411,6 +404,50 @@ fn open_window(tab: usize) {
             }
             // ---------- запись
             1 => {
+                u.section("Кодировщик видео");
+                if st.probing {
+                    u.text("Проверяю кодировщики на тестовых кадрах…", ui::DIM);
+                } else {
+                    let wanted = engine::preference();
+                    let mut options = vec![engine::AUTO];
+                    options.extend(st.available.iter().copied());
+                    if !options.contains(&wanted) { options.push(wanted); }
+                    let labels: Vec<_> = options.iter().map(|e| engine::encoder_label(e)).collect();
+                    let selected = options.iter().position(|&e| e == wanted);
+                    if let Some(i) = u.choice(&labels, selected) {
+                        cfg_set("video_encoder", json!(options[i]));
+                    }
+                    u.gap(6.);
+                    let next = engine::select_encoder(&st.available, wanted);
+                    if st.running {
+                        let active = engine::encoder_label(&st.encoder);
+                        u.row(|u| {
+                            if rec.is_none() && !st.saving && !engine::EXPORTING.load(Ordering::Acquire)
+                                && next.is_some() && u.button("Перезапустить буфер", false) {
+                                start_buffer();
+                            }
+                            u.text(&format!("Сейчас кодирует {active}"), ui::GOOD);
+                        });
+                    } else if let Some(ff) = engine::find_ffmpeg() {
+                        u.row(|u| {
+                            if u.button("Проверить снова", false) { engine::refresh(ff); }
+                            if let Some(e) = next {
+                                u.text(&format!("При запуске — {}", engine::encoder_label(e)), ui::DIM);
+                            }
+                        });
+                    }
+                    u.gap(4.);
+                    if next.is_none() && wanted != engine::AUTO {
+                        u.text("Этот кодировщик недоступен. Выбери другой или включи «Авто».", ui::BAD);
+                    } else if rec.is_some() {
+                        u.text("Сначала заверши запись видео, затем перезапусти буфер.", ui::DIM);
+                    } else if st.running && next != Some(st.encoder.as_str()) {
+                        u.text("Перезапусти буфер для смены кодировщика. Несохранённые секунды будут сброшены.", ui::DIM);
+                    } else {
+                        u.text("«Авто» отдаёт приоритет NVIDIA NVENC. Экран может обслуживать другая видеокарта.", ui::DIM);
+                    }
+                }
+                u.gap(12.);
                 u.section("Звук");
                 let mut v = cfg_b("sys_audio", true);
                 if u.check("Звук компьютера (игра, Discord, музыка)", &mut v) {
@@ -498,12 +535,7 @@ fn open_window(tab: usize) {
                 u.text("Игры лучше запускать в окне без рамки — полноэкранный режим может не записаться.", ui::DIM);
                 if st.running {
                     u.gap(8.0);
-                    u.row(|u| {
-                        u.text("Изменения применятся после перезапуска буфера.", ui::DIM);
-                    });
-                    if u.button("Перезапустить буфер", false) {
-                        start_buffer();
-                    }
+                    u.text("Для применения изменений перезапусти буфер вверху вкладки.", ui::DIM);
                 }
             }
             // ---------- настройки
