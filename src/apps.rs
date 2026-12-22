@@ -3,7 +3,9 @@
 //! Байты копятся по программам за каждый день в %APPDATA%\NetMeter\apps.json. Нужны права администратора.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
@@ -20,9 +22,40 @@ const SESSION: &str = "NetMeterApps";
 
 /// pid -> (принято, отправлено) с прошлого сбора
 static ACC: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
-/// (UDP?, локальный порт) -> pid: узнаём по отправке. Windows у многих UDP-пакетов на приёме
-/// (игры: GTA 5 / RAGE MP, звонки) пишет вместо программы «систему» — по порту находим настоящую.
-static PORTS: Mutex<Option<HashMap<(bool, u16), u32>>> = Mutex::new(None);
+// Не путать одноимённые порты разных узлов, старые соединения и разные протоколы.
+type Flow = (bool, SocketAddr, SocketAddr);
+type Owners = HashMap<Flow, (u32, Instant)>;
+static PORTS: Mutex<Option<Owners>> = Mutex::new(None);
+
+fn owner(owners: &mut Owners, flow: Flow, recv: bool, pid: u32, now: Instant) -> u32 {
+    let system = matches!(pid, 0 | 4 | u32::MAX);
+    if recv && system {
+        if let Some(&(p, seen)) = owners.get(&flow) {
+            if now.duration_since(seen).as_secs() < 60 {
+                return p;
+            }
+        }
+    } else if !system {
+        if owners.len() >= 20000 {
+            owners.retain(|_, (_, seen)| now.duration_since(*seen).as_secs() < 60);
+            if owners.len() >= 20000 {
+                owners.clear();
+            }
+        }
+        owners.insert(flow, (pid, now));
+    }
+    if system { 4 } else { pid }
+}
+
+fn endpoint(b: &[u8], port: &[u8]) -> SocketAddr {
+    let ip = if b.len() == 16 {
+        let v6 = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(b).unwrap());
+        v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6))
+    } else {
+        IpAddr::from([b[0], b[1], b[2], b[3]])
+    };
+    SocketAddr::new(ip, u16::from_be_bytes([port[0], port[1]]))
+}
 
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let r = &*rec;
@@ -36,52 +69,25 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
         27 | 59 => (true, true),
         _ => return,
     };
-    let need = if v6 { 40 } else { 16 };
-    if r.UserData.is_null() || (r.UserDataLength as usize) < need {
+    let po = if v6 { 40 } else { 16 };
+    if r.UserData.is_null() || (r.UserDataLength as usize) < po + 4 {
         return;
     }
     let b = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
     let mut pid = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    // порты: после двух адресов — порт получателя и порт отправителя
-    let po = if v6 { 40 } else { 16 };
-    let ports = if b.len() >= po + 4 {
-        Some((u16::from_be_bytes([b[po], b[po + 1]]), u16::from_be_bytes([b[po + 2], b[po + 3]])))
-    } else {
-        None
-    };
-    let sys = |p: u32| p == 0 || p == 4;
-    if !recv {
-        // отправка идёт из самой программы — если в данных «система», берём процесс из заголовка
-        if sys(pid) && !sys(r.EventHeader.ProcessId) {
-            pid = r.EventHeader.ProcessId;
-        }
-        if let (Some((_, sport)), false) = (ports, sys(pid)) {
-            if let Ok(mut g) = PORTS.lock() {
-                let m = g.get_or_insert_with(HashMap::new);
-                if m.len() > 20000 {
-                    m.clear();
-                }
-                m.insert((udp, sport), pid);
-            }
-        }
-    } else if sys(pid) {
-        if let (Some((dport, sport)), Ok(g)) = (ports, PORTS.lock()) {
-            if let Some(m) = g.as_ref() {
-                if let Some(p) = m.get(&(udp, dport)).or_else(|| m.get(&(udp, sport))) {
-                    pid = *p;
-                }
-            }
-        }
-    }
     let size = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as u64;
-    // локальный трафик внутри ПК (127.0.0.1, ::1) — не интернет
-    let loopback = if v6 {
-        b[8..23].iter().all(|x| *x == 0) && b[23] == 1
-    } else {
-        b[8] == 127
-    };
-    if loopback || size == 0 {
+    let mid = (8 + po) / 2;
+    let dst = endpoint(&b[8..mid], &b[po..]);
+    let src = endpoint(&b[mid..po], &b[po + 2..]);
+    if size == 0 || src.ip().is_loopback() || dst.ip().is_loopback() || src.ip() == dst.ip() {
         return;
+    }
+    if !recv && matches!(pid, 0 | 4 | u32::MAX) {
+        pid = r.EventHeader.ProcessId;
+    }
+    let flow = if recv { (udp, dst, src) } else { (udp, src, dst) };
+    if let Ok(mut g) = PORTS.lock() {
+        pid = owner(g.get_or_insert_with(HashMap::new), flow, recv, pid, Instant::now());
     }
     if let Ok(mut g) = ACC.lock() {
         let e = g.get_or_insert_with(HashMap::new).entry(pid).or_insert((0, 0));
@@ -119,7 +125,7 @@ pub fn stop() {
     }
 }
 
-fn start() -> Result<(), String> {
+fn start() -> Result<JoinHandle<()>, String> {
     stop();
     let mut name = w(SESSION);
     unsafe {
@@ -144,12 +150,15 @@ fn start() -> Result<(), String> {
             return Err("OpenTrace".into());
         }
         let tv = th.Value;
-        std::thread::spawn(move || {
+        Ok(std::thread::spawn(move || {
             let th = PROCESSTRACE_HANDLE { Value: tv };
-            ProcessTrace(&th, 1, std::ptr::null(), std::ptr::null());
-        });
+            let code = ProcessTrace(&th, 1, std::ptr::null(), std::ptr::null());
+            CloseTrace(th);
+            if code != 0 {
+                log(&format!("ProcessTrace завершён, код {code}"));
+            }
+        }))
     }
-    Ok(())
 }
 
 pub struct Apps {
@@ -157,8 +166,11 @@ pub struct Apps {
     data: Map<String, Value>,
     names: HashMap<u32, String>,
     pub status: String,
-    started: bool,
+    worker: Option<JoinHandle<()>>,
+    last_try: Option<Instant>,
+    last_names: Option<Instant>,
     last_save: Option<Instant>,
+    history: crate::history::History,
 }
 
 impl Apps {
@@ -173,7 +185,7 @@ impl Default for Apps {
             Value::Object(m) => m,
             _ => Map::new(),
         };
-        Apps { data, names: HashMap::new(), status: String::new(), started: false, last_save: None }
+        Apps { data, names: HashMap::new(), status: String::new(), worker: None, last_try: None, last_names: None, last_save: None, history: Default::default() }
     }
 }
 
@@ -185,7 +197,7 @@ pub fn pretty(exe: &str) -> String {
                  ("gamingservices.exe", "Xbox — игровые службы"), ("onedrive.sync.service.exe", "OneDrive"),
                  ("nvcontainer.exe", "NVIDIA"), ("nvidia overlay.exe", "NVIDIA Overlay"), ("netmeter.exe", "NetMeter"),
                  ("zapretdesk.exe", "Zapret Desk"), ("replaydesk.exe", "Replay Desk"), ("translatedesk.exe", "Translate Desk"),
-                 ("boostdesk.exe", "Boost Desk"), ("sounddesk.exe", "Sound Desk"), ("rvcontrolsvc.exe", "Radmin VPN"),
+                 ("sounddesk.exe", "Sound Desk"), ("rvcontrolsvc.exe", "Radmin VPN"),
                  ("winws.exe", "Zapret (обход)"), ("winws2.exe", "Zapret 2 (обход)"), ("searchhost.exe", "Поиск Windows"),
                  ("wuauclt.exe", "Обновления Windows"), ("mobsync.exe", "Синхронизация Windows"),
                  ("lghub_updater.exe", "Logitech G HUB"), ("epicwebhelper.exe", "Epic Games (браузер)"),
@@ -210,13 +222,25 @@ pub fn pretty(exe: &str) -> String {
 impl App {
     /// Раз в секунду: запустить подсчёт (если можно) и разнести накопленные байты по программам.
     pub fn apps_tick(&mut self) {
-        if !self.apps.started {
-            self.apps.started = true;
+        if self.apps.last_try.is_none() {
+            let reset = self.usage.v["reset_time"].as_i64().unwrap_or(0);
+            self.apps.history.lookup(0, reset);
+        }
+        if self.apps.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            self.apps.worker = None;
+            self.apps.status = "Сбор прерван. Повторный запуск через несколько секунд.".into();
+        }
+        if self.apps.worker.is_none() && self.apps.last_try.map_or(true, |t| t.elapsed().as_secs() >= 10) {
+            self.apps.last_try = Some(Instant::now());
             self.apps.status = if !is_admin() {
-                "Для подсчёта по программам нужен запуск от имени администратора.".into()
+                "Для учёта NetMeter в реальном времени нужны права администратора.".into()
             } else {
+                if let Ok(mut g) = PORTS.lock() { *g = None; }
                 match start() {
-                    Ok(()) => String::new(),
+                    Ok(worker) => {
+                        self.apps.worker = Some(worker);
+                        String::new()
+                    }
                     Err(e) => {
                         log(&format!("трафик по программам: {e}"));
                         e
@@ -224,17 +248,27 @@ impl App {
                 }
             };
         }
-        let Some(acc) = ACC.lock().ok().and_then(|mut g| g.take()) else { return };
-        if acc.is_empty() {
-            return;
+        if self.apps_collect() && self.apps.last_save.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+            self.apps_save();
         }
-        if acc.keys().any(|p| !self.apps.names.contains_key(p)) {
+    }
+
+    /// Собрать уже доставленные события, включая последний буфер перед выходом.
+    pub fn apps_collect(&mut self) -> bool {
+        let Some(acc) = ACC.lock().ok().and_then(|mut g| g.take()) else { return false };
+        if acc.is_empty() {
+            return false;
+        }
+        if self.apps.last_names.map_or(true, |t| t.elapsed().as_secs() >= 5)
+            || acc.keys().any(|p| !self.apps.names.contains_key(p)) {
+            self.apps.last_names = Some(Instant::now());
             self.apps.names = processes().into_iter().map(|(pid, _, n)| (pid, n)).collect();
             self.apps.names.insert(4, "system".into());
         }
         let day = today().iso();
-        let dm = self.apps.data.entry(day).or_insert_with(|| json!({})).as_object_mut().cloned().unwrap_or_default();
-        let mut dm = dm;
+        let bucket = self.apps.data.entry(day).or_insert_with(|| json!({}));
+        if !bucket.is_object() { *bucket = json!({}); }
+        let dm = bucket.as_object_mut().unwrap();
         for (pid, (rx, tx)) in acc {
             let name = self.apps.names.get(&pid).cloned().unwrap_or_else(|| if pid == 0 { "system".into() } else { "?".into() });
             let cur = dm.get(&name).and_then(|v| v.as_array()).map(|a| {
@@ -242,10 +276,25 @@ impl App {
             }).unwrap_or((0.0, 0.0));
             dm.insert(name, json!([cur.0 + rx as f64, cur.1 + tx as f64]));
         }
-        self.apps.data.insert(today().iso(), Value::Object(dm));
-        if self.apps.last_save.map_or(true, |t| t.elapsed().as_secs() >= 30) {
-            self.apps_save();
+        true
+    }
+
+    pub fn apps_finish(&mut self) {
+        if let Some(worker) = self.apps.worker.take() {
+            stop();
+            for _ in 0..25 {
+                if worker.is_finished() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
+        self.apps_collect();
+        self.apps_save();
+    }
+
+    pub fn reset_apps(&mut self) {
+        if let Ok(mut g) = ACC.lock() { *g = None; }
+        self.apps.data.clear();
+        self.apps_save();
     }
 
     pub fn apps_save(&mut self) {
@@ -259,8 +308,14 @@ impl App {
         self.apps.last_save = Some(Instant::now());
     }
 
-    /// Сумма по программам за дни, подходящие под `pred`, по убыванию.
-    pub(crate) fn apps_sum(&self, pred: impl Fn(&str) -> bool) -> Vec<(String, f64, f64)> {
+    /// Один источник на весь период. Записи Windows уже содержат часть событий NetMeter.
+    pub(crate) fn app_report(&self, period: usize, prefer_windows: bool, pred: impl Fn(&str) -> bool) -> crate::history::Report {
+        if prefer_windows {
+            let reset = self.usage.v["reset_time"].as_i64().unwrap_or(0);
+            if let Some(report) = self.apps.history.lookup(period, reset) {
+                return report;
+            }
+        }
         let mut m: HashMap<String, (f64, f64)> = HashMap::new();
         for (day, v) in &self.apps.data {
             if !pred(day) {
@@ -268,49 +323,52 @@ impl App {
             }
             for (name, a) in v.as_object().into_iter().flatten() {
                 let a = a.as_array();
-                let e = m.entry(name.clone()).or_insert((0.0, 0.0));
+                let e = m.entry(if name == "?" { String::new() } else { pretty(name) }).or_default();
                 e.0 += a.and_then(|a| a.first()).and_then(|x| x.as_f64()).unwrap_or(0.0);
                 e.1 += a.and_then(|a| a.get(1)).and_then(|x| x.as_f64()).unwrap_or(0.0);
             }
         }
-        let mut v: Vec<(String, f64, f64)> = m.into_iter().map(|(k, (a, b))| (k, a, b)).collect();
-        v.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap());
-        v
+        crate::history::Report::from_map(m, false)
     }
 }
 
 /// Окно «Трафик по программам».
 pub fn open_window() {
-    if !crate::style::is_old() {
-        crate::mainwin::open(crate::mainwin::P_APPS);
-        return;
-    }
-    let mut period = 0usize;
-    ui::open("Трафик по программам", 520.0, 1000, Box::new(move |u| {
-        if !page(u, &mut period) {
-            return true;
-        }
-        u.gap(14.0);
-        let mut keep = true;
-        u.row(|u| {
-            if u.button("Закрыть", true) {
-                keep = false;
-            }
-        });
-        keep
-    }));
+    crate::mainwin::open(crate::mainwin::P_APPS);
 }
 
-/// Содержимое «Трафик по программам». false — данных сейчас нет (кадр пропущен).
-const UNKNOWN: &str = "Не определено";
+fn volume(rx: f64, tx: f64, direction: usize) -> f64 {
+    match direction { 1 => rx, 2 => tx, _ => rx + tx }
+}
+
+pub(crate) fn share(bytes: f64, total: f64) -> String {
+    let pct = 100.0 * bytes / total.max(1.0);
+    if pct < 1.0 { "<1%".into() } else { format!("{pct:.0}%") }
+}
 
 /// Больше → меньше (false) или меньше → больше (true). Запоминается, пока NetMeter открыт.
 static LEAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static DIRECTION: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
+    if let Some(i) = u.choice(&["Сегодня", "Вчера", "7 дней", "Этот месяц"], Some(*period)) {
+        *period = i;
+    }
     let period_v = *period;
-    let Some((mut rows, status, (all_rx, all_tx))) = with_app(|a| {
+    u.gap(6.0);
+    if let Some(i) = u.choice(&["Журнал Windows", "Учёт NetMeter"], Some(LIVE.load(Relaxed) as usize)) {
+        LIVE.store(i == 1, Relaxed);
+    }
+    let live = LIVE.load(Relaxed);
+    u.gap(6.0);
+    if let Some(i) = u.choice(&["Всего", "Получено", "Отправлено"], Some(DIRECTION.load(Relaxed))) {
+        DIRECTION.store(i, Relaxed);
+    }
+    let dir = DIRECTION.load(Relaxed);
+    let Some((report, status, (all_rx, all_tx))) = with_app(|a| {
         let d = today();
         let (day, yest, ym) = (d.iso(), crate::stats::add_days_pub(d, -1).iso(), d.ym());
         let week: Vec<String> = (0..7).map(|i| crate::stats::add_days_pub(d, -i).iso()).collect();
@@ -328,67 +386,116 @@ pub fn page(u: &mut ui::Ui, period: &mut usize) -> bool {
                 all.1 += d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0);
             }
         }
-        (a.apps_sum(&pred), a.apps.status.clone(), all)
+        (a.app_report(period_v, !live, &pred), a.apps.status.clone(), all)
     }) else { u.skip(); return false };
-    if let Some(i) = u.choice(&["Сегодня", "Вчера", "7 дней", "Этот месяц"], Some(period_v)) {
-        *period = i;
-    }
     u.gap(6.0);
     let least = LEAST.load(Relaxed);
     if let Some(i) = u.choice(&["Больше всего", "Меньше всего"], Some(least as usize)) {
         LEAST.store(i == 1, Relaxed);
     }
     u.gap(10.0);
-    if !status.is_empty() {
+    if !report.windows && !status.is_empty() {
         u.text(&status, ui::BAD);
+        if !is_admin() {
+            u.row(|u| {
+                if u.button("Запустить от администратора", true) {
+                    crate::settings::ask_admin(u.hwnd, "Для сбора трафика в реальном времени нужны права администратора.");
+                }
+            });
+        }
         u.gap(6.0);
     }
-    // одна цифра на программу: сколько всего (скачала + отдала); несколько exe одной программы — вместе;
-    // мелочь до 100 КБ не показываем
-    let mut merged: Vec<(String, f64, f64)> = Vec::new();
-    for (n, rx, tx) in rows.drain(..) {
-        let p = pretty(&n);
-        match merged.iter_mut().find(|m| m.0 == p) {
-            Some(m) => { m.1 += rx; m.2 += tx; }
-            None => merged.push((p, rx, tx)),
-        }
-    }
-    rows = merged;
-    rows.retain(|r| r.1 + r.2 >= 100.0 * 1024.0);
-    // то, что Windows не привязала к программе, — тоже строкой, чтобы всё сходилось с «Всего»
-    let known: f64 = rows.iter().map(|r| r.1 + r.2).sum();
-    let unknown = (all_rx + all_tx) - known;
-    if unknown >= 1048576.0 {
-        rows.push((UNKNOWN.to_string(), unknown, 0.0));
-    }
-    rows.sort_by(|a, b| (b.1 + b.2).partial_cmp(&(a.1 + a.2)).unwrap());
-    let sum: f64 = rows.iter().map(|r| r.1 + r.2).sum();
-    let top = rows.iter().map(|r| r.1 + r.2).fold(0.0, f64::max);
-    if LEAST.load(Relaxed) {
-        rows.reverse();
-    }
-    // сверху — сколько всего съел интернет за период (по сетевой карте, как в лимите трафика)
-    let all = (all_rx + all_tx).max(sum);
+    let (rx, tx) = report.named();
+    let total = volume(rx, tx, dir);
+    let unnamed = volume(report.unnamed.0, report.unnamed.1, dir);
+    let mut rows = report.rows;
+    rows.retain(|r| volume(r.1, r.2, dir) > 0.);
+    rows.sort_by(|a, b| volume(b.1, b.2, dir).total_cmp(&volume(a.1, a.2, dir)));
+    let top = rows.first().map_or(1., |r| volume(r.1, r.2, dir));
+    if LEAST.load(Relaxed) { rows.reverse(); }
     let per = ["за сегодня", "за вчера", "за 7 дней", "за этот месяц"][period_v.min(3)];
-    u.text_f(&format!("Всего {per}: {}", fmt_size(all)), ui::FG, ui::Font::Big);
+    let label = ["Программы", "Получено программами", "Отправлено программами"][dir];
+    u.text_f(&format!("{label} {per} · {}", fmt_size(total)), ui::FG, ui::Font::Big);
     u.gap(2.0);
-    u.text("всё вместе — и что скачал, и что отправил", ui::DIM);
-    u.gap(10.0);
+    if !report.windows && !live {
+        u.text("Журнал Windows пока недоступен. Показаны замеры NetMeter.", ui::DIM);
+    }
+    u.text(&format!("Сетевая карта · получено {} · отправлено {}", fmt_size(all_rx), fmt_size(all_tx)), ui::DIM);
+    if unnamed > 0.0 {
+        u.text(&format!("Осталось без подписи программы · {}. В доли не входит.", fmt_size(unnamed)), ui::DIM);
+    }
     if rows.is_empty() {
-        u.text("По программам пока нет данных — NetMeter считает их с момента запуска.", ui::DIM);
+        u.text("За этот период нет записей с именами программ.", ui::DIM);
         return true;
     }
-    u.text("Кто сколько съел (полоска — по сравнению с самой «прожорливой», проценты — доля от всего):", ui::DIM);
+    u.text(if report.windows {
+        "Доли среди программ по данным Windows. Журнал обновляется с задержкой."
+    } else {
+        "Доли среди программ за время работы счётчика NetMeter."
+    }, ui::DIM);
     u.gap(6.0);
     for (name, rx, tx) in &rows {
-        let t = rx + tx;
-        let pct = 100.0 * t / all.max(1.0);
-        let p = if pct >= 1.0 { format!("{pct:.0}%") } else { "<1%".to_string() };
-        u.bar_row(name, &fmt_size(t), &p, t / top.max(1.0));
-    }
-    if rows.iter().any(|r| r.0 == UNKNOWN) {
-        u.gap(6.0);
-        u.text(&format!("«{UNKNOWN}» — Windows не сказала, чей это трафик, или NetMeter в это время был закрыт."), ui::DIM);
+        let t = volume(*rx, *tx, dir);
+        u.bar_row(name, &fmt_size(t), &share(t, total), t / top);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_require_matching_peer_and_recent_port_owner() {
+        let mut m = Owners::new();
+        let t = Instant::now();
+        let local = "192.0.2.1:50000".parse().unwrap();
+        let peer = "198.51.100.1:443".parse().unwrap();
+        let other = "198.51.100.2:443".parse().unwrap();
+        let f = (true, local, peer);
+        assert_eq!(owner(&mut m, f, false, 111, t), 111);
+        assert_eq!(owner(&mut m, f, true, 4, t), 111);
+        assert_eq!(owner(&mut m, (false, local, peer), true, 4, t), 4);
+        assert_eq!(owner(&mut m, (true, local, other), true, 4, t), 4);
+        assert_eq!(owner(&mut m, (true, peer, local), true, 4, t), 4);
+        assert_eq!(owner(&mut m, f, true, 4, t + std::time::Duration::from_secs(61)), 4);
+        assert_eq!(owner(&mut m, f, false, 222, t), 222);
+        assert_eq!(owner(&mut m, f, true, 0, t), 222);
+    }
+
+    #[test]
+    fn synthetic_network_events_exclude_loopback() {
+        let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        let mut buf = [0u8; 20];
+        buf[..4].copy_from_slice(&321u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&128u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&[198, 51, 100, 1]);
+        buf[12..16].copy_from_slice(&[192, 0, 2, 1]);
+        buf[16..20].copy_from_slice(&[1, 187, 195, 80]);
+        record.UserData = buf.as_mut_ptr().cast();
+        record.UserDataLength = buf.len() as u16;
+        record.EventHeader.EventDescriptor.Id = 42;
+        unsafe { on_event(&mut record); }
+        record.EventHeader.EventDescriptor.Id = 43;
+        buf[..4].copy_from_slice(&4u32.to_le_bytes());
+        buf[8..16].rotate_left(4);
+        buf[16..].rotate_left(2);
+        unsafe { on_event(&mut record); }
+        buf[12] = 127;
+        record.UserData = buf.as_mut_ptr().cast();
+        unsafe { on_event(&mut record); }
+        let acc = ACC.lock().unwrap().take().unwrap();
+        assert_eq!(acc, HashMap::from([(321, (128, 128))]));
+        let mapped = std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+        assert!(endpoint(&mapped.octets(), &[0, 1]).ip().is_loopback());
+    }
+
+    #[test]
+    fn small_flows_and_direction() {
+        assert_eq!(volume(15., 12., 0), 27.);
+        assert_eq!(volume(15., 12., 1), 15.);
+        assert_eq!(volume(15., 12., 2), 12.);
+        assert_eq!(share(1., 1000.), "<1%");
+        assert_eq!(share(15., 60.), "25%");
+    }
 }

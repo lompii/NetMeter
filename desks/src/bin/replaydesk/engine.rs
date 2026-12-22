@@ -13,6 +13,15 @@ use desk::common::{cfg_b, cfg_n, cfg_s};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 pub const SEG: f64 = 2.0;
+pub const LENGTHS: [[u32; 3]; 2] = [[10, 20, 30], [60, 90, 120]];
+pub const LENGTH_KEYS: [&str; 2] = ["short_secs", "long_secs"];
+
+pub fn lengths() -> [u32; 2] {
+    std::array::from_fn(|i| {
+        let n = cfg_n(LENGTH_KEYS[i], 0.) as u32;
+        if LENGTHS[i].contains(&n) { n } else { [30, 60][i] }
+    })
+}
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -21,13 +30,14 @@ pub struct Status {
     pub encoder: String,
     pub error: String,
     pub saving: bool,
+    pub saved_secs: u32,
     pub last_clip: Option<PathBuf>,
     pub ffmpeg: Option<PathBuf>,
     pub probing: bool,
 }
 
 pub static STATUS: Mutex<Status> = Mutex::new(Status {
-    running: false, since: None, encoder: String::new(), error: String::new(), saving: false, last_clip: None,
+    running: false, since: None, encoder: String::new(), error: String::new(), saving: false, saved_secs: 0, last_clip: None,
     ffmpeg: None, probing: false,
 });
 
@@ -56,7 +66,7 @@ fn chunk_no(p: &Path) -> u64 {
 
 /// Начать запись видео: буфер уже пишет экран кусками — просто перестаём удалять куски с этого места.
 pub fn record_start() {
-    if VIDEO.lock().unwrap().is_some() {
+    if EXPORTING.load(Ordering::Acquire) || VIDEO.lock().unwrap().is_some() {
         return;
     }
     if !status().running {
@@ -300,7 +310,11 @@ pub fn start() {
     stop();
     // идёт склейка записи (в том числе только что остановленной) — подождать, иначе удалим её куски
     let t = Instant::now();
-    while EXPORTING.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(300) {
+    while EXPORTING.load(Ordering::Relaxed) || status().saving {
+        if t.elapsed() >= Duration::from_secs(300) {
+            set_err("Дождись завершения сохранения перед перезапуском буфера.");
+            return;
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
     let Some(ff) = find_ffmpeg() else {
@@ -396,7 +410,8 @@ pub fn start() {
     std::thread::spawn(move || {
         while run.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(2));
-            let keep = ((cfg_n("max_len", 60.0).max(30.0) + 10.0) / SEG) as usize + 2;
+            if !run.load(Ordering::Acquire) { break; }
+            let keep = (lengths()[1] as f64 / SEG) as usize + 7;
             let mut ch = chunks();
             let protect = *PROTECT.lock().unwrap();
             if ch.len() > keep {
@@ -406,6 +421,7 @@ pub fn start() {
                     }
                 }
             }
+            crate::wake(crate::EV_REDRAW);
             let dead = REC.lock().unwrap().as_mut().map_or(false, |r| matches!(r.child.try_wait(), Ok(Some(_))));
             if dead && run.load(Ordering::Relaxed) {
                 let log = std::fs::read_to_string(base_dir().join("ffmpeg.log")).unwrap_or_default();
@@ -560,7 +576,7 @@ pub fn stop() {
     }
 }
 
-/// Готовые куски буфера по порядку (последний ещё пишется — его не берём).
+/// Куски по порядку. Последний ещё записывается.
 fn chunks() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(buffer_dir()).map(|rd| {
         rd.flatten().map(|e| e.path())
@@ -584,13 +600,15 @@ pub fn save(secs: u32) {
             return;
         }
         s.saving = true;
+        s.error.clear();
     }
     std::thread::spawn(move || {
         let res = save_now(secs);
         let mut s = STATUS.lock().unwrap();
         s.saving = false;
         match res {
-            Ok(p) => {
+            Ok((p, actual)) => {
+                s.saved_secs = actual;
                 s.last_clip = Some(p);
                 drop(s);
                 crate::wake(crate::EV_SAVED);
@@ -604,50 +622,72 @@ pub fn save(secs: u32) {
     });
 }
 
-fn save_now(secs: u32) -> Result<PathBuf, String> {
-    let ff = find_ffmpeg().ok_or("нет FFmpeg")?;
+// Сохраняем последний момент перед нажатием. Даём FFmpeg завершить текущий
+// сегмент и никогда не читаем файл, пока он ещё открыт на запись.
+fn save_now(secs: u32) -> Result<(PathBuf, u32), String> {
+    let ff = find_ffmpeg().ok_or("Нет FFmpeg")?;
     let mut ch = chunks();
-    ch.pop(); // пишется прямо сейчас
-    if ch.is_empty() {
-        return Err("Буфер ещё пустой — подожди пару секунд.".into());
+    let limit = ch.last().map(|p| chunk_no(p)).ok_or("Буфер ещё пуст. Подожди пару секунд.")?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(2800) && status().running {
+        if ch.last().is_some_and(|p| chunk_no(p) > limit) { break; }
+        std::thread::sleep(Duration::from_millis(100));
+        ch = chunks();
     }
-    let need = (secs as f64 / SEG).ceil() as usize + 1;
-    let take: Vec<PathBuf> = ch[ch.len().saturating_sub(need)..].to_vec();
-    // копируем куски, чтобы сторож не удалил их во время склейки
-    let tmp = base_dir().join("export");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    ch.pop();
+    ch.retain(|p| chunk_no(p) <= limit);
+    let take = tail(&ch, secs);
+    let dest = clips_dir();
+    let out = unique_clip(&dest, &stamp());
+    export_clip(&ff, take, &base_dir(), &out)?;
+    Ok((out, (take.len() as f64 * SEG) as u32))
+}
+
+fn tail(parts: &[PathBuf], secs: u32) -> &[PathBuf] {
+    let need = (secs as f64 / SEG).ceil() as usize;
+    &parts[parts.len().saturating_sub(need)..]
+}
+
+fn unique_clip(dir: &Path, time: &str) -> PathBuf {
+    for n in 0.. {
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let p = dir.join(format!("Replay-{time}{suffix}.mp4"));
+        if !p.exists() && !p.with_extension("partial.mp4").exists() { return p; }
+    }
+    unreachable!()
+}
+
+struct ExportDir(PathBuf);
+impl Drop for ExportDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn export_clip(ff: &Path, parts: &[PathBuf], root: &Path, out: &Path) -> Result<(), String> {
+    if parts.is_empty() { return Err("Буфер ещё пуст. Подожди пару секунд.".into()); }
+    let dir = root.join(format!("export-{}-{}", std::process::id(), stamp()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let tmp = ExportDir(dir);
     let mut list = String::new();
-    for (i, p) in take.iter().enumerate() {
-        let dst = tmp.join(format!("part-{i:03}.mkv"));
-        std::fs::copy(p, &dst).map_err(|e| e.to_string())?;
-        list.push_str(&format!("file 'part-{i:03}.mkv'\n"));
+    for (i, p) in parts.iter().enumerate() {
+        let dst = tmp.0.join(format!("part-{i:03}.mkv"));
+        // Ссылки сохраняют доступ к сегментам после очистки буфера. На FAT — копии.
+        if std::fs::hard_link(p, &dst).is_err() {
+            std::fs::copy(p, &dst).map_err(|e| format!("Не удалось прочитать фрагмент клипа. {e}"))?;
+        }
+        list.push_str(&format!("file 'part-{i:03}.mkv'\nduration {SEG}\n"));
     }
-    std::fs::write(tmp.join("concat.txt"), list).map_err(|e| e.to_string())?;
-    let joined = tmp.join("joined.mkv");
-    let ok = ffmpeg_cmd(&ff).current_dir(&tmp)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", "concat.txt", "-c", "copy", "joined.mkv"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success());
-    if !ok {
-        return Err("Не удалось склеить запись.".into());
-    }
-    let name = format!("Replay-{}.mp4", stamp());
-    let out = clips_dir().join(&name);
+    std::fs::write(tmp.0.join("concat.txt"), list).map_err(|e| e.to_string())?;
     let part = out.with_extension("partial.mp4");
-    // последние secs секунд (по ключевым кадрам — они каждые 2 с) и «быстрый старт» для плееров
-    let ok = ffmpeg_cmd(&ff)
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-sseof", &format!("-{secs}"), "-i"])
-        .arg(&joined)
-        .args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
-        .arg(&part)
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success());
-    let _ = std::fs::remove_dir_all(&tmp);
-    if !ok {
+    let result = ffmpeg_cmd(ff).current_dir(&tmp.0)
+        .args(["-hide_banner", "-loglevel", "error", "-n", "-f", "concat", "-safe", "1", "-i", "concat.txt",
+               "-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&part).stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if !result.status.success() || part.metadata().map_or(true, |m| m.len() < 128) {
+        let detail: String = String::from_utf8_lossy(&result.stderr).lines().next().unwrap_or("").chars().take(160).collect();
         let _ = std::fs::remove_file(&part);
-        return Err("Не удалось сохранить клип.".into());
+        return Err(format!("Не удалось сохранить клип. {detail}"));
     }
-    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
-    Ok(out)
+    std::fs::rename(&part, out).map_err(|e| format!("Клип готов в {}. {e}", part.display()))
 }
 
 fn stamp() -> String {
@@ -763,4 +803,33 @@ fn walk_find(dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn boundaries_and_short_buffer() {
+        let sections: Vec<_>=(0..80).map(|i| PathBuf::from(format!("chunk-{i:08}.mkv"))).collect();
+        for secs in LENGTHS.into_iter().flatten() {
+            let selected=tail(&sections,secs);
+            assert_eq!(selected.len()*2,secs as usize);
+            assert_eq!(selected.last(),sections.last());
+        }
+        assert_eq!(tail(&sections[..3],120), &sections[..3]);
+        assert!(tail(&[],30).is_empty());
+    }
+    #[test]
+    #[ignore = "Requires generated MKV test segments in NM_MEDIA_TEST"]
+    fn remux_synthetic_clip() {
+        let folder=PathBuf::from(std::env::var_os("NM_MEDIA_TEST").unwrap());
+        let ff=PathBuf::from(std::env::var_os("NM_FFMPEG").unwrap());
+        let segments: Vec<_>=(0..6).map(|i| folder.join(format!("chunk-{i:08}.mkv"))).collect();
+        let out=unique_clip(&folder,"demo");
+        export_clip(&ff,tail(&segments,10),&folder,&out).unwrap();
+        assert!(out.is_file());
+        assert_ne!(unique_clip(&folder,"demo"),out);
+        assert!(segments.iter().all(|f|f.exists()));
+        println!("{}",out.display());
+    }
 }

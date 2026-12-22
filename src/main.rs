@@ -1,10 +1,12 @@
 //! NetMeter 2 (Rust) — виджет на панели задач Windows: скорость сети, пинг, трафик за день/месяц.
 //! Шаг 1: виджет, меню, пинг до CS2 / своих адресов, подсчёт трафика, автозапуск.
 
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
 mod net;
+mod history;
+mod startup;
 mod ping;
 mod stats;
 mod ui;
@@ -190,7 +192,6 @@ struct App {
     tray_rect: Option<RECT>,
     screen: (i32, i32),
     drag: Option<Drag>,
-    stats: Option<stats::StatsWin>,
     spd_hist: VecDeque<(f64, f64)>,
     speed: net::SpeedShared,
     ext_ip: Arc<Mutex<Option<String>>>,
@@ -520,9 +521,9 @@ impl App {
             Status::Wait => ("…".to_string(), pal.dim),
             Status::Lost => ("нет ответа".to_string(), C_BAD),
             Status::Ok => {
-                let ms = p.ms.unwrap_or(0.0) + off;
+                let ms = (p.ms.unwrap_or(0.0) + off).max(0.0);
                 let col = if p.loss >= 5.0 { C_LOSS } else { ping_color(ms) };
-                (if ms < 1.0 { "<1 мс".into() } else { format!("{:.0} мс", ms) }, col)
+                (format!("{} мс", ping::reading(ms, off)), col)
             }
         };
         drop(p);
@@ -548,7 +549,7 @@ impl App {
         v.push(("Σ".into(), sum_col, true));
         v.push((fmt_size(sum), pal.fg, true));
         // цвета значков — от интерфейса (как на макетах); на светлой панели — обычные тёмные
-        if !self.light && !style::is_old() && !self.theme.festive() {
+        if !self.light && !self.theme.festive() {
             let st = style::get();
             let (d, u, sg) = match st.key {
                 "graphite" => (st.accent, 0xffb36b, 0x9aa0a6),
@@ -740,34 +741,24 @@ impl App {
         let now = Instant::now();
         let cur = net::read_counters();
         let el = now.duration_since(self.last_t).as_secs_f64().max(0.001);
-        let (mut drx, mut dtx) = (0u64, 0u64);
-        for (k, (rx, tx)) in &cur {
-            if let Some((prx, ptx)) = self.last.get(k) {
-                drx += rx.saturating_sub(*prx);
-                dtx += tx.saturating_sub(*ptx);
+        if !cur.is_empty() {
+            (self.down, self.up) = self.usage.sample(
+                &today().iso(), &self.last, &cur, boot_time(), el, self.tick_n == 0,
+            );
+            self.last = cur;
+            self.last_t = now;
+            self.tick_n += 1;
+            if self.tick_n % 5 == 0 || self.tick_n == 1 {
+                self.usage.save();
             }
+        } else {
+            // При ошибке чтения сохраняем предыдущий снимок и время для следующего замера.
+            self.down = 0.0;
+            self.up = 0.0;
         }
-        self.last = cur;
-        self.last_t = now;
-        self.down = drx as f64 / el;
-        self.up = dtx as f64 / el;
-        let day = today().iso();
-        self.usage.add(&day, drx, dtx, self.down, self.up);
         self.spd_hist.push_back((self.down, self.up));
         while self.spd_hist.len() > 120 {
             self.spd_hist.pop_front();
-        }
-        self.tick_n += 1;
-        if self.tick_n == 1 {
-            // досчитать трафик, прошедший, пока NetMeter был закрыт (после обновления, вылета, выхода)
-            let (mrx, mtx) = self.usage.missed(&self.last, boot_time());
-            if mrx + mtx > 0 {
-                self.usage.add(&day, mrx, mtx, 0.0, 0.0);
-            }
-        }
-        if self.tick_n % 5 == 0 || self.tick_n == 1 {
-            self.usage.remember(&self.last, boot_time());
-            self.usage.save();
         }
         self.auto_tick();
         mainwin::set_host(self.hwnd);
@@ -855,47 +846,36 @@ impl App {
     }
 
     fn set_theme(&mut self, key: &str) {
+        if self.theme.key == key { return; }
         self.cfg.set("theme", json!(key));
         self.theme = theme::get(key);
-        let wt = self.wt();
-        theme::set_light(theme::is_light(wt.bg));
-        ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
-        // главное окно новых интерфейсов — заново: другая шапка и цвета
-        mainwin::restart(mainwin::P_SETTINGS + 3);
-        self.make_fonts();
-        self.place();
+        self.refresh_appearance();
         self.update_shortcut(false);
-        if let Some(s) = self.stats.as_ref() {
-            // окно статистики переоткрываем в новой теме
-            unsafe { PostMessageW(s.hwnd, WM_CLOSE, 0, 0) };
-            self.post_form(ID_STATS);
-        }
     }
 
-    /// Цвета окон и меню: от выбранного интерфейса, у старого — от темы.
+    /// Палитра окон и меню.
     fn wt(&self) -> &'static theme::Theme {
-        // «Светлая» и «Своя» темы задают цвета окон и в новых интерфейсах
-        if matches!(self.theme.key, "light" | "custom") {
+        if self.theme.key == "light" {
             return self.theme;
         }
         style::get().theme.as_ref().unwrap_or(self.theme)
     }
 
-    /// Сменить интерфейс окон (старый или один из новых).
+    /// Сменить интерфейс окон.
     fn set_style(&mut self, key: &str) {
+        if style::get().key == key { return; }
         self.cfg.set("ui_style", json!(key));
         style::set(key);
+        self.refresh_appearance();
+    }
+
+    fn refresh_appearance(&mut self) {
         let wt = self.wt();
         theme::set_light(theme::is_light(wt.bg));
         ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
-        if let Some(st) = self.stats.as_ref() {
-            unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
-            self.post_form(ID_STATS);
-        }
-        // виджет — в стиле нового интерфейса: шрифт, цвета, неон / полоска HUD
+        mainwin::refresh();
         self.make_fonts();
         self.place();
-        self.render();
     }
 
     fn set_language(&mut self, en: bool) {
@@ -903,10 +883,6 @@ impl App {
         i18n::set_english(en);
         self.make_fonts();
         self.place();
-        if let Some(st) = self.stats.as_ref() {
-            unsafe { PostMessageW(st.hwnd, WM_CLOSE, 0, 0) };
-            self.post_form(ID_STATS);
-        }
     }
 
     /// Ярлык «NetMeter» на рабочем столе с иконкой текущей темы.
@@ -938,7 +914,7 @@ impl App {
     /// окна настроек/статистики и оверлей продолжали обновляться.
     fn build_menu(&mut self) -> (HMENU, Vec<(String, String)>, HWND) {
         let p = self.ping.lock().unwrap();
-        let target = p.target.clone();
+        let target = self.selected_target(&p.target);
         let pops = p.pops.clone();
         let regions = p.regions.clone();
         drop(p);
@@ -979,7 +955,10 @@ impl App {
                 continue;
             }
             let extra = regions.get(*code).copied().flatten()
-                .map(|ms| format!("   — {:.0} мс", ms + self.cfg.offset_for(code, true))).unwrap_or_default();
+                .map(|ms| {
+                    let off = self.cfg.offset_for(code, true);
+                    format!("   — {} мс", ping::reading(ms + off, off))
+                }).unwrap_or_default();
             menu::item(tm, ID_REGION + i, &format!("CS2 · {ru}{extra}"), target == *code);
         }
         menu::sep(tm);
@@ -1380,8 +1359,7 @@ impl App {
                 self.cfg.set("admin", json!(on));
                 if on && !is_admin() {
                     let r = ui::msg(self.hwnd, "Перезапустить NetMeter с правами администратора сейчас?\n\n\
-                                     При автозапуске вместе с Windows права не запрашиваются — так не будет \
-                                     окна UAC при каждом включении ПК.", MB_YESNO | MB_ICONQUESTION);
+                                     Запрос прав при автозапуске включается отдельно в разделе «Система».", MB_YESNO | MB_ICONQUESTION);
                     if r == IDYES && relaunch_as_admin() {
                         unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
                     }
@@ -1742,7 +1720,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 ID_LIMIT_CUSTOM => game::open_custom_limit(),
                 ID_OV_KEYS => { with_app(|a| a.record_hotkey()); }
                 // новые интерфейсы: всё — страницы одного главного окна
-                _ if !style::is_old() && matches!(wp, ID_STATS | ID_SETTINGS | ID_SETTINGS_OV | ID_SETTINGS_LOOK | ID_SETTINGS_PING) => {
+                ID_STATS | ID_SETTINGS | ID_SETTINGS_OV | ID_SETTINGS_LOOK | ID_SETTINGS_PING => {
                     let page = match wp {
                         ID_STATS => mainwin::P_OVERVIEW,
                         ID_SETTINGS_OV => mainwin::P_SETTINGS + 2,
@@ -1755,11 +1733,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ if (mainwin::MSG_BASE..mainwin::MSG_BASE + mainwin::PAGES.len()).contains(&wp) => {
                     mainwin::create(wp - mainwin::MSG_BASE);
                 }
-                ID_STATS => { with_app(|a| a.open_stats()); }
-                ID_SETTINGS => settings::open(0),
-                ID_SETTINGS_OV => settings::open(2),
-                ID_SETTINGS_LOOK => settings::open(3),
-                ID_SETTINGS_PING => settings::open(1),
                 _ => {}
             }
             0
@@ -1779,6 +1752,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_QUERYENDSESSION | WM_ENDSESSION => {
             with_app(|a| {
                 a.usage.save();
+                a.apps_collect();
                 a.apps_save();
             });
             1
@@ -1795,9 +1769,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !a.widget.is_null() {
                     unsafe { DestroyWindow(a.widget) };
                 }
+                a.apps_finish();
                 a.usage.save();
-                a.apps_save();
-                apps::stop();
                 for (_, m) in a.mirrors.drain(..) {
                     unsafe { DestroyWindow(m) };
                 }
@@ -1858,10 +1831,16 @@ fn main() {
     unsafe {
         // масштаб фиксируется при запуске: виджет не «раздувается», когда игра меняет разрешение
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
-        // права администратора — только при ручном запуске, не при автозапуске (иначе UAC при каждом включении ПК)
         let cfg0 = Config::load();
-        if cfg0.b("admin") && !is_admin() && !args.iter().any(|a| a == "--autostart") && relaunch_as_admin() {
-            return;
+        let auto = args.iter().any(|a| a == "--autostart");
+        if !is_admin() {
+            // Запись Run старой версии могла сработать следом за заданием входа в Windows.
+            if (auto || cfg0.b("admin")) && startup::request_start(&exe_path()) {
+                return;
+            }
+            if cfg0.b("admin") && (!auto || cfg0.b("admin_autostart")) && relaunch_as_admin() {
+                return;
+            }
         }
         kill_other_instances();
         CreateMutexW(std::ptr::null(), 0, w("Local\\NetMeter_single_instance").as_ptr());
@@ -1907,12 +1886,6 @@ fn main() {
             GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 0,
         };
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gp_token, &gp_in, std::ptr::null_mut());
-        if let (Some(a), Some(d)) = (std::env::args().nth(1), std::env::args().nth(2)) {
-            if a == "--banner-shot" {
-                crate::banner::shots(&d);
-                return;
-            }
-        }
         let light = taskbar_is_light();
         if !light {
             enable_dark_menus(hwnd);
@@ -1926,13 +1899,6 @@ fn main() {
             cfg.set("widget_ping", json!(false));
             cfg.set("v2_first_run_done", json!(true));
         }
-        // поправки пинга, подогнанные под старый способ замера (1 пакет раз в 2 с), теперь неточные —
-        // один раз сбрасываем к стандартной
-        if !cfg.b("offsets_v2") {
-            cfg.set("ping_offsets", json!({}));
-            cfg.set("ping_offset", json!(0));
-            cfg.set("offsets_v2", json!(true));
-        }
         let ov_on = cfg.b("overlay");
         // оверлей при запуске скрыт — показывается по сочетанию клавиш (если не выбрано иначе)
         let ov_start = cfg.b("ov_show_on_start");
@@ -1941,10 +1907,15 @@ fn main() {
             cfg.set("theme", json!(theme::by_date(today())));
         }
         i18n::init(&cfg.s("lang"));
-        theme::set_custom(cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32), cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
         style::set(&cfg.s("ui_style"));
+        if cfg.s("ui_style") != style::get().key {
+            cfg.set("ui_style", json!(style::get().key));
+        }
         let theme_now = theme::get(&cfg.s("theme"));
-        let wt = if matches!(theme_now.key, "light" | "custom") { theme_now } else { style::get().theme.as_ref().unwrap_or(theme_now) };
+        if cfg.s("theme") != theme_now.key {
+            cfg.set("theme", json!(theme_now.key));
+        }
+        let wt = if theme_now.key == "light" { theme_now } else { style::get().theme.as_ref().unwrap_or(theme_now) };
         theme::set_light(theme::is_light(wt.bg));
         ui::set_palette(wt.bg, wt.card, wt.btn, wt.icon);
         let target = { let t = cfg.s("target"); if t.is_empty() { "sto".to_string() } else { t } };
@@ -1984,7 +1955,6 @@ fn main() {
             tray_rect: None,
             screen: (0, 0),
             drag: None,
-            stats: None,
             spd_hist: VecDeque::new(),
             speed: Arc::new(Mutex::new(net::SpeedTest::default())),
             ext_ip: Arc::new(Mutex::new(None)),
@@ -2000,6 +1970,7 @@ fn main() {
             upd: Default::default(),
             lan: lan::Lan::default(),
         };
+        app.apps_tick();
         app.make_fonts();
         app.update_shortcut(false);
         app.create_widget();

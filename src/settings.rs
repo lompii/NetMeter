@@ -37,12 +37,11 @@ pub(crate) struct Snap {
     shortcut: bool,
     autostart: bool,
     admin_cfg: bool,
+    admin_autostart: bool,
     limit: f64,
     multi: bool,
     english: bool,
     upd_on: bool,
-    custom_bg: u32,
-    custom_acc: u32,
     skin: String,
     ov_low: bool,
     ov_gpu: bool,
@@ -78,7 +77,7 @@ pub(crate) fn snap() -> Option<Snap> {
             month: a.cfg.s("sum_mode") == "month",
             bits: a.cfg.b("bits"),
             hide_fs: a.cfg.b("hide_fullscreen"),
-            target: a.cfg.s("target"),
+            target: a.selected_target(&target),
             target_label,
             customs,
             pops_ok,
@@ -94,12 +93,11 @@ pub(crate) fn snap() -> Option<Snap> {
             shortcut: a.cfg.v.get("desktop_shortcut").and_then(|v| v.as_bool()).unwrap_or(true),
             autostart: autostart_get(),
             admin_cfg: a.cfg.b("admin"),
+            admin_autostart: a.cfg.b("admin_autostart"),
             limit: a.cfg.f("month_limit_gb").unwrap_or(0.0),
             multi: a.cfg.v.get("multi_monitor").and_then(|v| v.as_bool()).unwrap_or(true),
             english: crate::i18n::english(),
             upd_on: a.updates_on(),
-            custom_bg: a.cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32),
-            custom_acc: a.cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32),
             skin: a.cfg.s("skin"),
             ov_low: a.cfg.b("ov_low"),
             ov_gpu: a.cfg.b("ov_gpu"),
@@ -121,7 +119,7 @@ fn set(key: &str, v: Value) {
     });
 }
 
-fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
+pub(crate) fn ask_admin(hwnd: windows_sys::Win32::Foundation::HWND, why: &str) {
     if is_admin() {
         return;
     }
@@ -155,33 +153,8 @@ fn widget_restyle() {
 const SCALES: [f64; 6] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
 const LIMITS: [f64; 6] = [0.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
 
-pub fn open(tab: usize) {
-    let mut tab = tab.min(TABS.len() - 1);
-    let mut reopen = false;
-    ui::open("NetMeter — настройки", 580.0, 1000, Box::new(move |u| {
-        let Some(s) = snap() else { u.skip(); return true };
-        if let Some(t) = u.tabs(&TABS, tab) {
-            tab = t;
-        }
-        let mut keep = true;
-        tab_body(u, tab, &s, &mut reopen);
-        u.gap(18.0);
-        u.row(|u| {
-            if u.button("Готово", true) {
-                keep = false;
-            }
-        });
-        if reopen {
-            // шрифты окна — от интерфейса: открываем настройки заново уже в новом виде
-            with_app(|a| a.post_form(crate::ID_SETTINGS_LOOK));
-            return false;
-        }
-        keep
-    }));
-}
-
-/// Одна вкладка настроек (и страница главного окна в новых интерфейсах).
-pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) {
+/// Содержимое страницы настроек.
+pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap) {
         match tab {
             // ---------------- Виджет ----------------
             0 => {
@@ -436,53 +409,19 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                 let sl: Vec<&str> = crate::style::STYLES.iter().map(|x| x.label).collect();
                 if let Some(i) = u.choice(&sl, crate::style::STYLES.iter().position(|x| x.key == s.ui_style)) {
                     with_app(|a| a.set_style(crate::style::STYLES[i].key));
-                    *reopen = true;
-                }
-                if !s.ui_style.is_empty() {
-                    u.gap(4.0);
-                    if u.button("Вернуть старый интерфейс", false) {
-                        with_app(|a| a.set_style(""));
-                        *reopen = true;
-                    }
                 }
                 u.gap(12.0);
                 u.section("Тема");
-                if !s.ui_style.is_empty() {
-                    u.text("Сезонные темы добавляют праздничную шапку, «Светлая» и «Своя» меняют цвета окон.", ui::DIM);
-                    u.gap(4.0);
-                }
-                let mut labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
-                labels.push("Своя");
-                let sel = if s.theme == "custom" { Some(THEMES.len()) } else { THEMES.iter().position(|t| t.key == s.theme) };
+                u.text("Тема меняет пейзаж в шапке, а интерфейс — его палитру и детали.", ui::DIM);
+                u.gap(4.0);
+                let labels: Vec<&str> = THEMES.iter().map(|t| t.label).collect();
+                let sel = THEMES.iter().position(|t| t.key == s.theme);
                 if let Some(i) = u.choice(&labels, sel) {
-                    with_app(|a| a.set_theme(if i < THEMES.len() { THEMES[i].key } else { "custom" }));
+                    with_app(|a| a.set_theme(THEMES[i].key));
                 }
                 u.gap(6.0);
                 if u.button("Выбрать по текущей дате", false) {
                     with_app(|a| a.set_theme(theme::by_date(today())));
-                }
-                if s.theme == "custom" {
-                    u.gap(10.0);
-                    u.text("Свои цвета", ui::FG);
-                    u.text("Цвет фона и акцента для своей темы. Светлый фон — тёмный текст, и наоборот.", ui::DIM);
-                    u.gap(4.0);
-                    let (mut bg_click, mut acc_click) = (false, false);
-                    u.row(|u| {
-                        bg_click = u.button("Фон…", false);
-                        acc_click = u.button("Акцент…", false);
-                    });
-                    let pick = if bg_click { Some(("custom_bg", s.custom_bg)) } else if acc_click { Some(("custom_acc", s.custom_acc)) } else { None };
-                    if let Some((key, cur)) = pick {
-                        if let Some(c) = crate::transfer::pick_color(u.hwnd, cur) {
-                            with_app(|a| {
-                                a.cfg.set(key, json!(c));
-                                let (bg, acc) = (a.cfg.f("custom_bg").map_or(0x1e2230, |v| v as u32),
-                                                 a.cfg.f("custom_acc").map_or(0x7c4dff, |v| v as u32));
-                                theme::set_custom(bg, acc);
-                                a.set_theme("custom");
-                            });
-                        }
-                    }
                 }
                 u.gap(12.0);
                 u.section("Язык");
@@ -521,19 +460,6 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                         with_app(|a| a.command(id, &[]));
                     }
                 }
-                if crate::style::is_old() {
-                    // в новых интерфейсах у Zapret своя страница в меню слева
-                    u.gap(12.0);
-                    zapret_body(u, s);
-                    u.gap(12.0);
-                    replay_body(u);
-                    u.gap(12.0);
-                    translate_body(u);
-                    u.gap(12.0);
-                    boost_body(u);
-                    u.gap(12.0);
-                    sound_body(u);
-                }
             }
             // ---------------- Система ----------------
             _ => {
@@ -546,11 +472,20 @@ pub(crate) fn tab_body(u: &mut ui::Ui, tab: usize, s: &Snap, reopen: &mut bool) 
                 if u.check("Запускать от имени администратора", &mut ad) {
                     set("admin", json!(ad));
                     if ad {
-                        ask_admin(u.hwnd, "Права администратора нужны для FPS в оверлее и автопинга до сервера игры.");
+                        ask_admin(u.hwnd, "Права нужны для FPS, автопинга и учёта NetMeter в реальном времени.");
                     }
                 }
-                u.text("Нужно для FPS и автопинга. При автозапуске с Windows права не запрашиваются — \
-                        без окна UAC при включении ПК.", ui::DIM);
+                if crate::startup::enabled(&exe_path()) {
+                    u.text("Автозапуск с правами администратора настроен в Планировщике Windows.", ui::GOOD);
+                } else if ad {
+                    let mut on = s.admin_autostart;
+                    if u.check("Запрашивать права при автозапуске", &mut on) {
+                        set("admin_autostart", json!(on));
+                    }
+                    u.text("Потребуется подтверждение UAC. Журнал Windows доступен и без прав администратора.", ui::DIM);
+                } else {
+                    u.text("Журнал Windows доступен и без прав администратора.", ui::DIM);
+                }
                 u.gap(12.0);
                 u.section("Лимит трафика в месяц");
                 let mut labels: Vec<String> = LIMITS.iter()
@@ -701,18 +636,60 @@ pub(crate) fn zapret_body(u: &mut ui::Ui, s: &Snap) {
     }
 }
 
-/// Страница Replay Desk (клипы как ShadowPlay).
+// Состояние Desk 2.2 и команды кнопок. Старые версии продолжают работать через ярлыки.
+fn desk_host(class: &str) -> Option<(windows_sys::Win32::Foundation::HWND, String)> {
+    unsafe {
+        let h = FindWindowW(w(class).as_ptr(),std::ptr::null());
+        if h.is_null() { return None; }
+        let mut buf = [0u16; 100];
+        let n = GetWindowTextW(h,buf.as_mut_ptr(),buf.len() as i32);
+        Some((h,String::from_utf16_lossy(&buf[..n.max(0) as usize])))
+    }
+}
+
+fn desk_action(hwnd: windows_sys::Win32::Foundation::HWND, id: usize) {
+    unsafe { PostMessageW(hwnd,WM_APP + 47,id,0); }
+}
+
 pub(crate) fn replay_body(u: &mut ui::Ui) {
-    let about = ["Держит в памяти последние секунды экрана со звуком — как ShadowPlay.",
-                 "Ctrl+Alt+F8 сохраняет 30 секунд, Ctrl+Alt+F9 — минуту, в MP4.",
-                 "Записывает и обычное видео любой длины: Ctrl+Alt+F10 — старт и стоп.",
-                 "Кодирует видеокартой (NVIDIA, AMD, Intel), игре почти не мешает.",
-                 "Клип можно залить в LomCloud и сразу получить ссылку."];
+    let about = ["Сохраняй последние секунды игры со звуком в MP4 или записывай длинное видео.",
+                 "Короткий клип — 10, 20 или 30 секунд. Длинный — 60, 90 или 120 секунд.",
+                 "Длину, сочетания клавиш и папку можно изменить в Replay Desk."];
     if let Some(path) = crate::extras::page(u, &crate::extras::REPLAY, &about, "") {
-        u.gap(12.0);
+        let (mut short,mut long) = (30,60);
+        u.gap(12.);
+        if let Some((host, state)) = desk_host("ReplayDeskHost") {
+            let p: Vec<_> = state.split(':').collect();
+            if p.len()>=7 && p[0]=="ReplayDesk" {
+                short=p[3].parse::<u32>().unwrap_or(30);
+                long=p[4].parse::<u32>().unwrap_or(60).max(1);
+                let ready=p[5].parse::<u32>().unwrap_or(0);
+                u.section("Буфер повтора");
+                if p[1]=="1" {
+                    u.text(&format!("Доступно {ready} из {long} с"),ui::GOOD);
+                    u.progress(ready as f64/long as f64);
+                } else {u.text("Включи буфер в Replay Desk, чтобы сохранять клипы.",ui::DIM);}
+                u.gap(6.);
+                u.row(|u| {
+                    if p[6]=="1" {u.text("Сохраняю клип…",ui::GOOD);}
+                    else if p[1]=="1" {
+                        for (i,n) in [short,long].iter().enumerate() {
+                            if u.button(&format!("Клип {n} с"),true) {desk_action(host,i+1);}
+                        }
+                    }
+                    if u.button("Открыть папку",false) {desk_action(host,3);}
+                });
+            }
+        } else {
+            let cfg = crate::extras::desk_settings(&crate::extras::REPLAY);
+            short=cfg["short_secs"].as_u64().unwrap_or(30) as u32;
+            long=cfg["long_secs"].as_u64().unwrap_or(60) as u32;
+            u.text("В Replay Desk можно открыть библиотеку и выбрать длительность клипов.",ui::DIM);
+        }
+        u.gap(12.);
         crate::extras::hotkeys(u, &crate::extras::REPLAY, &path, &[
-            ("hk_30", 0x77, "сохранить 30 секунд"),
-            ("hk_60", 0x78, "сохранить 60 секунд"),
+            ("hk_30", 0x77, &format!("клип {short} с")),
+            ("hk_60", 0x78, &format!("клип {long} с")),
             ("hk_rec", 0x79, "начать / остановить запись видео"),
         ]);
         u.gap(12.0);
@@ -722,21 +699,6 @@ pub(crate) fn replay_body(u: &mut ui::Ui) {
             set("widget_rec", json!(v));
             widget_restyle();
         }
-    }
-}
-
-/// Страница Boost Desk (игровой режим).
-pub(crate) fn boost_body(u: &mut ui::Ui) {
-    let about = ["Игровой режим одной кнопкой — или сам, когда запускаешь игру.",
-                 "Питание «Высокая производительность», без уведомлений и фоновой записи Xbox Game Bar.",
-                 "Закрывает выбранные программы (браузер, лаунчеры, торрент) и освобождает оперативную память.",
-                 "Может приостановить обновления Windows и дать игре высокий приоритет.",
-                 "Закрыл игру — всё возвращается как было, программы запускаются снова."];
-    if let Some(path) = crate::extras::page(u, &crate::extras::BOOST, &about, "") {
-        u.gap(12.0);
-        crate::extras::hotkeys(u, &crate::extras::BOOST, &path, &[("hk_toggle", 0x42, "игровой режим: вкл / выкл")]);
-        u.gap(6.0);
-        u.text("Что делать в игровом режиме и какие программы закрывать — в самом Boost Desk.", ui::DIM);
     }
 }
 
@@ -762,13 +724,27 @@ pub(crate) fn sound_body(u: &mut ui::Ui) {
 
 /// Страница Translate Desk (перевод с экрана и из буфера обмена).
 pub(crate) fn translate_body(u: &mut ui::Ui) {
-    let about = ["Выделяешь область экрана — программа распознаёт текст и переводит.",
-                 "Переводит и скопированный текст: Ctrl+Alt+Y. Перевод — плашкой прямо на экране.",
-                 "Живой перевод: выбранная область (например, чат в игре) переводится сама каждые пару секунд.",
-                 "Текст распознаётся на компьютере (OCR Windows), перевод — Google.",
-                 "Перевод сразу копируется, последние переводы хранятся в истории."];
+    let about = ["Оригинал и перевод рядом. Можно вручную указать исходный язык.",
+                 "Режим игрового чата сохраняет ники, теги, время и ID игроков.",
+                 "Выдели область экрана или переведи скопированное. Текст отправляется в Google."];
     if let Some(path) = crate::extras::page(u, &crate::extras::TRANSLATE, &about, "") {
-        u.gap(12.0);
+        u.gap(12.);
+        if let Some((host,state))=desk_host("TranslateDeskHost") {
+            if state.starts_with("TranslateDesk:") {
+                let active=state.starts_with("TranslateDesk:1:");
+                u.section("Быстрый перевод");
+                u.row(|u|{
+                    if u.button("Область экрана",true){desk_action(host,1);}
+                    if u.button("Перевести из буфера",false){desk_action(host,2);}
+                    if u.button(if active {"Остановить живой перевод"}else{"Живой перевод"},active){desk_action(host,3);}
+                });
+                u.gap(5.);
+                u.text("Распознанный или скопированный текст отправляется в Google для перевода.",ui::DIM);
+            }
+        } else {
+            u.text("Открой Translate Desk для перевода с экрана, из буфера или из чата игры.",ui::DIM);
+        }
+        u.gap(12.);
         crate::extras::hotkeys(u, &crate::extras::TRANSLATE, &path, &[
             ("hk_area", 0x54, "перевести область экрана"),
             ("hk_clip", 0x59, "перевести скопированное"),

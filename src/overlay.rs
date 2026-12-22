@@ -105,10 +105,64 @@ fn pm_log(msg: &str) {
     }
 }
 
+type Frames = VecDeque<(Instant, f64, f64)>;
+
+fn record_frame(q: &mut Frames, now: Instant, t: f64, ms: f64) {
+    if !ms.is_finite() || ms <= 0.0 {
+        return;
+    }
+    if let Some((_, last, _)) = q.back() {
+        if t.is_finite() != last.is_finite() || t < *last {
+            q.clear();
+        } else if t.is_finite() && t == *last {
+            return;
+        }
+    }
+    q.push_back((now, t, ms));
+    while q.len() > 16384 || q.front().is_some_and(|(_, first, _)| t - first > 10.0) {
+        q.pop_front();
+    }
+}
+
+/// Один кадр задаёт начало интервала. Время до него не принадлежит окну измерения.
+fn frame_rate(q: &Frames, now: Instant) -> Option<(usize, f64)> {
+    let &(arrival, last, _) = q.back()?;
+    if now.saturating_duration_since(arrival).as_secs_f64() > 1.0 {
+        return None;
+    }
+    if last.is_finite() {
+        let mut count = 0;
+        let mut span = 0.0;
+        for (_, t, _) in q.iter().rev().skip(1) {
+            if last - t > 1.0 { break; }
+            span = last - t;
+            count += 1;
+        }
+        if span > 0.0 { Some((count, count as f64 / span)) } else { None }
+    } else {
+        let mut count = 0;
+        let mut span = 0.0;
+        for (_, _, ms) in q.iter().rev() {
+            if span + ms > 1000.0 { break; }
+            span += ms;
+            count += 1;
+        }
+        if count >= 2 { Some((count, 1000.0 * count as f64 / span)) } else { None }
+    }
+}
+
+fn low_fps(q: &Frames) -> Option<f64> {
+    let mut times: Vec<_> = q.iter().skip(1).map(|x| x.2).collect();
+    if times.len() < 30 { return None; }
+    let k = times.len().div_ceil(100);
+    times.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+    Some(1000.0 * k as f64 / times[..k].iter().sum::<f64>())
+}
+
 pub struct FpsMeter {
     child: Option<Child>,
     job: HANDLE,
-    data: Arc<Mutex<HashMap<(u32, u64), VecDeque<(Instant, f64, f64)>>>>, // (когда пришло, время кадра в PresentMon, мс между кадрами)
+    data: Arc<Mutex<HashMap<(u32, u64), Frames>>>, // (когда пришло, время кадра в PresentMon, мс между кадрами)
     pub status: Arc<Mutex<String>>,
     last_try: Option<Instant>,
     /// «1% low» последней найденной цепочки кадров: средний FPS худшего 1% кадров за 10 с
@@ -153,6 +207,10 @@ impl FpsMeter {
         if self.running() {
             return;
         }
+        // У прежнего процесса могут остаться непрочитанные строки в stdout.
+        self.data = Arc::new(Mutex::new(HashMap::new()));
+        self.status = Arc::new(Mutex::new("запускается".into()));
+        self.low.set(None);
         self.last_try = Some(Instant::now());
         let Some(exe) = resource("PresentMon.exe") else {
             *self.status.lock().unwrap() = "нет PresentMon.exe".into();
@@ -207,7 +265,7 @@ impl FpsMeter {
                 let (Some(cp), Some(cm)) = (col_pid, col_ms) else { continue };
                 let (Some(p), Some(m)) = (parts.get(cp), parts.get(cm)) else { continue };
                 let (Ok(pid), Ok(ms)) = (p.parse::<u32>(), m.parse::<f64>()) else { continue };
-                if ms <= 0.0 {
+                if !ms.is_finite() || ms <= 0.0 {
                     continue;
                 }
                 if seen.insert(pid) {
@@ -221,10 +279,7 @@ impl FpsMeter {
                 let q = d.entry((pid, sc)).or_default();
                 // точное время кадра — PresentMon отдаёт строки пачками, время прихода неточное
                 let t = col_t.and_then(|c| parts.get(c)).and_then(|x| x.parse::<f64>().ok()).unwrap_or(f64::NAN);
-                q.push_back((Instant::now(), t, ms));
-                if q.len() > 2000 {
-                    q.pop_front();
-                }
+                record_frame(q, Instant::now(), t, ms);
             }
             pm_log("PresentMon завершился");
             let mut s = st.lock().unwrap();
@@ -256,44 +311,12 @@ impl FpsMeter {
             }
             !q.is_empty()
         });
-        // основная цепочка кадров игры — та, где кадров больше всего
-        let mut best: Option<(usize, f64, Option<f64>)> = None;
-        for ((p, _), q) in d.iter() {
-            if *p != pid {
-                continue;
-            }
-            // цепочка перестала рисовать (свернули) — пропускаем
-            if q.back().map_or(true, |(t, _, _)| now.duration_since(*t).as_secs_f64() > 1.5) {
-                continue;
-            }
-            // ровно последняя секунда по часам самого PresentMon: кадров за секунду = FPS
-            let last = q.back().map(|x| x.1).unwrap_or(f64::NAN);
-            let vals: Vec<f64> = if last.is_finite() {
-                q.iter().filter(|(_, t, _)| t.is_finite() && *t > last - 1.0).map(|x| x.2).collect()
-            } else {
-                q.iter().filter(|(t, _, _)| now.duration_since(*t).as_secs_f64() <= 1.0).map(|x| x.2).collect()
-            };
-            if vals.len() < 2 {
-                continue;
-            }
-            let span: f64 = vals.iter().sum();
-            let f = vals.len() as f64 * 1000.0 / span.max(1.0);
-            if best.map_or(true, |(n, _, _)| vals.len() > n) {
-                // 1% low: худший 1% кадров за последние 10 секунд
-                let mut all: Vec<f64> = q.iter().map(|x| x.2).filter(|v| v.is_finite() && *v > 0.0).collect();
-                let low = if all.len() >= 30 {
-                    all.sort_by(|a, b| b.partial_cmp(a).unwrap());
-                    let k = (all.len() / 100).max(1);
-                    let avg = all[..k].iter().sum::<f64>() / k as f64;
-                    Some((1000.0 / avg).min(f))
-                } else {
-                    None
-                };
-                best = Some((vals.len(), f, low));
-            }
-        }
-        self.low.set(best.and_then(|b| b.2));
-        best.map(|b| b.1)
+        // Сравниваем только цепочки этого процесса, не смешивая их кадры.
+        let best = d.iter().filter(|((p, _), _)| *p == pid)
+            .filter_map(|((_, sc), q)| frame_rate(q, now).map(|(n, fps)| (n, *sc, fps, q)))
+            .max_by_key(|(n, sc, _, _)| (*n, *sc));
+        self.low.set(best.and_then(|(_, _, _, q)| low_fps(q)));
+        best.map(|(_, _, fps, _)| fps)
     }
 
     pub fn stop(&mut self) {
@@ -309,7 +332,8 @@ impl FpsMeter {
                 });
             }
         }
-        self.data.lock().unwrap().clear();
+        self.low.set(None);
+        self.data = Arc::new(Mutex::new(HashMap::new()));
         *self.status.lock().unwrap() = "выключен".into();
     }
 }
@@ -414,7 +438,6 @@ pub struct Overlay {
     hk_spoiled: bool,
     pub recording: bool,
     rec_hwnd: HWND,
-    kids: (u32, Option<Instant>, Vec<u32>, Vec<u32>),
     pos: (i32, i32),
     size: (i32, i32),
     prepared: bool,
@@ -428,7 +451,7 @@ impl Overlay {
         Overlay {
             hwnd: std::ptr::null_mut(), visible, moving: None, in_move_mode: false, fps: FpsMeter::new(),
             rtss_on: false, hk_armed: false, hk_spoiled: false, recording: false, rec_hwnd: std::ptr::null_mut(),
-            kids: (0, None, Vec::new(), Vec::new()), pos: (0, 0), size: (0, 0), prepared: false,
+            pos: (0, 0), size: (0, 0), prepared: false,
             graph: VecDeque::new(), hw: crate::hw::Hw::default(),
         }
     }
@@ -646,8 +669,7 @@ impl App {
         }
     }
 
-    /// FPS активной программы. Если сама не рисует (браузер, Discord) — её дочерний процесс;
-    /// на рабочем столе — FPS Windows (dwm.exe).
+    /// Привязка только к процессу активного окна.
     fn fps_for_foreground(&mut self) -> Option<f64> {
         let pid = unsafe {
             let fg = GetForegroundWindow();
@@ -657,43 +679,11 @@ impl App {
             }
             pid
         };
-        if pid != 0 {
-            if let Some(f) = self.ov.fps.fps(pid) {
-                return Some(f);
-            }
-        }
-        if self.ov.kids.0 != pid || self.ov.kids.1.map_or(true, |t| t.elapsed().as_secs() >= 3) {
-            let procs = processes();
-            let mut kids = Vec::new();
-            let mut stack = vec![pid];
-            while let Some(p) = stack.pop() {
-                for (c, pp, _) in &procs {
-                    if *pp == p && *c != p && !kids.contains(c) && pid != 0 {
-                        kids.push(*c);
-                        stack.push(*c);
-                    }
-                }
-            }
-            let dwm = procs.iter().filter(|p| p.2 == "dwm.exe").map(|p| p.0).collect();
-            self.ov.kids = (pid, Some(Instant::now()), kids, dwm);
-        }
-        // у нескольких дочерних процессов — берём самый «быстрый» (и его 1% low)
-        let mut best: Option<(f64, Option<f64>)> = None;
-        for k in self.ov.kids.2.clone() {
-            if let Some(v) = self.ov.fps.fps(k) {
-                if best.map_or(true, |(b, _)| v > b) {
-                    best = Some((v, self.ov.fps.low.get()));
-                }
-            }
-        }
-        if let Some((v, low)) = best {
-            self.ov.fps.low.set(low);
-            return Some(v);
-        }
-        self.ov.kids.3.iter().find_map(|d| self.ov.fps.fps(*d))
+        if pid == 0 { None } else { self.ov.fps.fps(pid) }
     }
 
     fn fps_now(&mut self) -> (Option<f64>, String) {
+        self.ov.fps.low.set(None);
         if !self.cfg.b("overlay_fps") {
             return (None, String::new());
         }
@@ -721,8 +711,8 @@ impl App {
         }).unwrap_or_else(|| p.target.clone());
         match p.status {
             Status::Ok if p.ms.is_some() => {
-                let ms = p.ms.unwrap() + off;
-                (format!("{ms:.0} мс"), ping_color(ms), Some(ms), p.loss, name)
+                let ms = (p.ms.unwrap() + off).max(0.0);
+                (format!("{} мс", crate::ping::reading(ms, off)), ping_color(ms), Some(ms), p.loss, name)
             }
             Status::Lost => ("нет пинга".into(), 0xe57373, None, p.loss, name),
             _ => ("… мс".into(), 0xbdbdbd, None, p.loss, name),
@@ -764,7 +754,10 @@ impl App {
             }
             if self.ov_ping_on() {
                 match ping_ms {
-                    Some(ms) => parts.push(format!("<C=9E9E9E>Ping<C> <C={:06X}>{ms:.0} ms<C>", ping_color(ms))),
+                    Some(ms) => {
+                        let prefix = if ping_t.starts_with('≈') { "~" } else { "" };
+                        parts.push(format!("<C=9E9E9E>Ping<C> <C={:06X}>{prefix}{ms:.0} ms<C>", ping_color(ms)));
+                    }
                     None if ping_t == "нет пинга" => parts.push("<C=9E9E9E>Ping<C> <C=E57373>LOST<C>".into()),
                     None => parts.push("<C=9E9E9E>Ping<C> ...".into()),
                 }
@@ -792,6 +785,9 @@ impl App {
             });
         }
         if self.ov_ping_on() {
+            if self.auto.active.as_ref().is_some_and(|a| crate::game::GTA_PROCS.contains(&a.exe.as_str())) {
+                items.push((name.chars().take(32).collect(), 0xbdbdbd));
+            }
             items.push((ping_t, ping_c));
         }
         items.extend(self.ov_extra());
@@ -1192,5 +1188,55 @@ unsafe extern "system" fn ov_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_high_fps_and_stale_frames() {
+        let now = Instant::now();
+        let mut q = Frames::new();
+        for i in 0..=3960 {
+            record_frame(&mut q, now, i as f64 / 360.0, 1000.0 / 360.0);
+        }
+        assert_eq!(q.len(), 3601);
+        assert!((frame_rate(&q, now).unwrap().1 - 360.0).abs() < 0.01);
+        assert!((low_fps(&q).unwrap() - 360.0).abs() < 0.01);
+        assert!(frame_rate(&q, now + std::time::Duration::from_secs(2)).is_none());
+    }
+
+    #[test]
+    fn pause_outside_window_and_invalid_samples() {
+        let now = Instant::now();
+        let mut q = Frames::new();
+        record_frame(&mut q, now, 0.0, 10.0);
+        record_frame(&mut q, now, 20.0, 20000.0);
+        for i in 1..=60 {
+            record_frame(&mut q, now, 20.0 + i as f64 / 60.0, 1000.0 / 60.0);
+        }
+        record_frame(&mut q, now, 21.0, 1.0);
+        record_frame(&mut q, now, 22.0, f64::NAN);
+        assert_eq!(frame_rate(&q, now).unwrap().1, 60.0);
+        assert!((low_fps(&q).unwrap() - 60.0).abs() < 0.01);
+        record_frame(&mut q, now, 1.0, 10.0);
+        assert!(frame_rate(&q, now).is_none());
+    }
+
+    #[test]
+    fn only_the_requested_process_and_one_swap_chain() {
+        let meter = FpsMeter::new();
+        let now = Instant::now();
+        for (pid, sc, fps) in [(10, 1, 90), (10, 2, 30), (20, 1, 144)] {
+            let mut d = meter.data.lock().unwrap();
+            for i in 0..=fps {
+                record_frame(d.entry((pid, sc)).or_default(), now, i as f64 / fps as f64, 1000.0 / fps as f64);
+            }
+        }
+        assert_eq!(meter.fps(10), Some(90.0));
+        assert_eq!(meter.fps(30), None);
+        assert_eq!(meter.low.get(), None);
     }
 }

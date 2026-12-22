@@ -4,6 +4,7 @@
 //! Нужны права администратора (без них Windows не даёт смотреть сетевые события).
 
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -45,10 +46,70 @@ fn ignored_port(p: u16) -> bool {
 /// Минимум пакетов за 3 секунды, чтобы считать, что идёт катка (меню игры шлёт гораздо меньше).
 const MIN_PACKETS: u32 = 45;
 
+fn gta(exe: &str) -> bool {
+    matches!(exe, "gta5.exe" | "gta5_enhanced.exe" | "ragemp_v.exe")
+}
+
+/// У GTA окно входа и интерфейс RAGE могут принадлежать другому процессу.
+/// При Alt+Tab ищем настоящий процесс игры. Сам по себе лаунчер не доказывает подключение.
+fn game_to_check(procs: &[(u32, u32, String)], front: Option<(u32, String)>, full: bool) -> Option<(u32, String)> {
+    if let Some((pid, exe)) = &front {
+        if KNOWN.contains(&exe.as_str()) && !game::GTA_PROCS.contains(&exe.as_str()) {
+            return Some((*pid, exe.clone()));
+        }
+    }
+    if let Some((pid, _, exe)) = procs.iter().filter(|p| gta(&p.2))
+        .max_by_key(|p| (p.2 != "ragemp_v.exe", front.as_ref().is_some_and(|f| f.0 == p.0))) {
+        return Some((*pid, exe.clone()));
+    }
+    front.filter(|(_, exe)| !game::GTA_PROCS.contains(&exe.as_str())
+        && !NOT_GAMES.contains(&exe.as_str()) && full)
+}
+
+type Saved = HashMap<(Ipv4Addr, u16), (String, String)>;
+
+/// Подпись доверяем только совпадению адреса И порта. DNS выполняется в рабочем потоке.
+fn saved_servers(customs: &[(String, String)], hits: &[Found]) -> Saved {
+    let mut saved = Saved::new();
+    for (name, addr) in customs {
+        let Some((host, port)) = addr.rsplit_once(':') else { continue };
+        let Ok(port) = port.parse::<u16>() else { continue };
+        if !hits.iter().any(|h| h.port == port) { continue; }
+        let Ok(ips) = (host, port).to_socket_addrs() else { continue };
+        for ip in ips {
+            if let SocketAddr::V4(v) = ip {
+                saved.entry((*v.ip(), port)).or_insert_with(|| (name.clone(), addr.clone()));
+            }
+        }
+    }
+    saved
+}
+
+struct Capture {
+    exe: String,
+    pid: u32,
+    result: Result<Vec<Found>, String>,
+    saved: Saved,
+}
+
+fn best_server<'a>(items: &'a [&Found], saved: &Saved, is_gta: bool) -> Option<&'a Found> {
+    let known = |f: &Found| is_gta && saved.contains_key(&(f.ip, f.port));
+    items.iter().copied()
+        .filter(|f| f.n >= MIN_PACKETS || (known(f) && f.n >= 10))
+        .max_by_key(|f| (known(f), f.n))
+}
+
+fn keep_after_gap(is_gta: bool, quiet: &mut u8) -> bool {
+    *quiet = quiet.saturating_add(1);
+    is_gta && *quiet < 2
+}
+
 pub struct Active {
     pub exe: String,
     pub addr: String,
-    pids: Vec<u32>,
+    pid: u32,
+    saved: Option<(String, String)>,
+    quiet: u8,
     since: Instant,
     ok_seen: bool,
     /// регион Valve, если сервер — релей CS2/Dota (для поправки под пинг в игре)
@@ -57,16 +118,14 @@ pub struct Active {
     pub from_log: bool,
     /// участок релей → игровой сервер по сети Valve, мс (из лога CS2)
     pub back: f64,
-    /// пинг до релея по замеру Steam в момент подключения — для автокалибровки
-    steam_front: Option<f64>,
-    calibrated: bool,
 }
 
 #[derive(Default)]
 pub struct Auto {
     pub active: Option<Active>,
     busy: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<(String, Vec<u32>, Result<Vec<Found>, String>)>>>,
+    result: Arc<Mutex<Option<Capture>>>,
+    pending: Option<String>,
     next: Option<Instant>,
     blacklist: HashSet<String>,
     /// вручную выбран другой адрес — пока эта игра запущена, автопинг её не трогает
@@ -78,6 +137,9 @@ pub struct Auto {
 /// Сейчас на переднем плане игра? (известная или развёрнутая на весь экран, но не браузер/плеер)
 pub fn game_in_front(own: windows_sys::Win32::Foundation::HWND) -> bool {
     foreground().map_or(false, |(pid, exe)| {
+        if exe == "ragemp_game_ui.exe" {
+            return processes().iter().any(|p| gta(&p.2));
+        }
         if KNOWN.contains(&exe.as_str()) {
             return true;
         }
@@ -125,8 +187,9 @@ fn family(pid: u32, exe: &str) -> HashMap<u32, String> {
             out.insert(*p, n.clone());
         }
     }
-    if game::GTA_PROCS.contains(&exe) || exe.contains("rage") {
-        out.extend(game::game_pids());
+    if gta(exe) {
+        out.extend(procs.iter().filter(|p| game::GTA_PROCS.contains(&p.2.as_str()))
+            .map(|p| (p.0, p.2.clone())));
     }
     out
 }
@@ -150,12 +213,21 @@ impl App {
         self.cfg.v.get("auto_game_ping").and_then(|v| v.as_bool()).unwrap_or(true)
     }
 
-    /// Подпись цели пинга, если сейчас работает автопинг: «CS2 · 155.133.226.70:27015».
+    /// Показываем фактическую цель. В конфиге остаётся адрес для возврата после игры.
+    pub fn selected_target(&self, target: &str) -> String {
+        self.auto.active.as_ref().filter(|a| a.addr == target)
+            .and_then(|a| a.saved.as_ref()).map(|(_, addr)| addr.clone())
+            .unwrap_or_else(|| target.to_string())
+    }
+
     pub fn auto_label(&self) -> Option<String> {
-        self.auto.active.as_ref().map(|a| match a.pop.as_deref().and_then(crate::ping::region_name) {
-            Some(r) if a.back >= 1.0 => format!("{} · релей {r} + {:.0} мс до сервера", game_label(&a.exe), a.back),
-            Some(r) => format!("{} · {r} (релей {})", game_label(&a.exe), a.addr),
-            None => format!("{} · {}", game_label(&a.exe), a.addr),
+        self.auto.active.as_ref().map(|a| {
+            if let Some((name, _)) = &a.saved { return name.clone(); }
+            match a.pop.as_deref().and_then(crate::ping::region_name) {
+                Some(r) if a.back >= 1.0 => format!("{} · релей {r} + {:.0} мс до сервера", game_label(&a.exe), a.back),
+                Some(r) => format!("{} · {r} (релей {})", game_label(&a.exe), a.addr),
+                None => format!("{} · {}", game_label(&a.exe), a.addr),
+            }
         })
     }
 
@@ -171,11 +243,18 @@ impl App {
     }
 
     pub fn auto_game_name(&self) -> Option<String> {
-        self.auto.active.as_ref().map(|a| game_label(&a.exe))
+        self.auto.active.as_ref().map(|a| a.saved.as_ref()
+            .map_or_else(|| game_label(&a.exe), |(name, _)| name.clone()))
     }
 
     /// Вернуть пинг к адресу, выбранному вручную.
     pub fn auto_restore(&mut self, why: &str) {
+        if !self.auto_on() {
+            self.auto.pending = None;
+            self.auto.suppressed = None;
+            self.auto.next = None;
+            self.auto.note.clear();
+        }
         if self.auto.active.take().is_some() {
             let t = { let t = self.cfg.s("target"); if t.is_empty() { "sto".to_string() } else { t } };
             let mut p = self.ping.lock().unwrap();
@@ -189,13 +268,15 @@ impl App {
 
     /// Вручную выбрали цель — автопинг не мешает, пока эта игра запущена.
     pub fn auto_manual_override(&mut self) {
-        if let Some(a) = self.auto.active.take() {
-            self.auto.suppressed = Some(a.exe);
+        let active = self.auto.active.take().map(|a| a.exe);
+        let pending = self.auto.pending.take();
+        if let Some(exe) = active.or(pending) {
+            self.auto.suppressed = Some(exe);
             self.auto.note = "выбран адрес вручную — автопинг ждёт следующую игру".into();
         }
     }
 
-    fn auto_activate(&mut self, exe: String, pids: Vec<u32>, f: &Found) {
+    fn auto_activate(&mut self, exe: String, pid: u32, f: &Found, saved: Option<(String, String)>) {
         let addr = format!("{}:{}", f.ip, f.port);
         // это релей Valve? — тогда знаем регион
         let ip = f.ip.to_string();
@@ -215,17 +296,21 @@ impl App {
         log(&format!("автопинг: {exe} → {addr} ({} пакетов за 3 с){}", f.n,
                      pop.as_deref().map(|p| format!(", регион Valve {p}")).unwrap_or_default()));
         self.auto.note = String::new();
-        self.auto.active = Some(Active { exe, addr, pids, since: Instant::now(), ok_seen: false, pop,
-                                         from_log: false, back: 0.0, steam_front: None, calibrated: false });
+        self.auto.active = Some(Active { exe, addr, pid, saved, quiet: 0, since: Instant::now(), ok_seen: false, pop,
+                                         from_log: false, back: 0.0 });
         self.render();
     }
 
-    fn auto_start_capture(&mut self, exe: String, pids: HashMap<u32, String>) {
+    fn auto_start_capture(&mut self, exe: String, pid: u32) {
+        let pids = family(pid, &exe);
+        let customs = self.cfg.custom_targets();
+        self.auto.pending = Some(exe.clone());
         self.auto.busy.store(true, Ordering::SeqCst);
         let (busy, res) = (self.auto.busy.clone(), self.auto.result.clone());
         std::thread::spawn(move || {
-            let r = game::capture_udp(&pids, 3);
-            *res.lock().unwrap() = Some((exe, pids.keys().copied().collect(), r));
+            let result = game::capture_udp(&pids, 3);
+            let saved = result.as_ref().map(|rows| saved_servers(&customs, rows)).unwrap_or_default();
+            *res.lock().unwrap() = Some(Capture { exe, pid, result, saved });
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -234,49 +319,19 @@ impl App {
     fn auto_from_log(&mut self, pid: u32, r: crate::cs2log::Route) {
         let addr = format!("{}:{}", r.ip, r.port);
         let same = self.auto.active.as_ref().map_or(false, |a| a.from_log && a.addr == addr);
-        if !same {
+        if !same || self.auto.active.as_ref().is_some_and(|a| a.back != r.back) {
             let mut p = self.ping.lock().unwrap();
             p.target = addr.clone();
             p.reset();
         }
         log(&format!("CS2 (console.log): релей {} {addr}, Steam {:.0} мс, до сервера +{:.0} мс",
                      r.pop, r.front, r.back));
-        self.auto.note = String::new();
+        self.auto.note = format!("Steam при выборе маршрута · {:.0} мс. В оверлее — текущая оценка по релею.", r.front + r.back);
         self.auto.suppressed = None;
         self.auto.active = Some(Active {
-            exe: "cs2.exe".into(), addr, pids: vec![pid], since: Instant::now(), ok_seen: false,
-            pop: Some(r.pop), from_log: true, back: r.back, steam_front: Some(r.front), calibrated: same,
+            exe: "cs2.exe".into(), addr, pid, saved: None, quiet: 0, since: Instant::now(), ok_seen: false,
+            pop: Some(r.pop), from_log: true, back: r.back,
         });
-        self.render();
-    }
-
-    /// Автокалибровка: в момент подключения Steam написал свой пинг до релея — сравниваем со своим
-    /// замером того же релея и запоминаем разницу для этого региона. Дальше пинг совпадает с игрой.
-    fn auto_calibrate(&mut self) {
-        let Some(a) = self.auto.active.as_mut() else { return };
-        if a.calibrated || !a.from_log || a.since.elapsed() < Duration::from_secs(25) {
-            return;
-        }
-        let (Some(front), Some(pop)) = (a.steam_front, a.pop.clone()) else { return };
-        // медиана сырых замеров за последние ~20 с — устойчивее, чем текущее значение
-        let mut v: Vec<f64> = { let p = self.ping.lock().unwrap(); p.hist.iter().rev().take(20).filter_map(|x| *x).collect() };
-        if v.len() < 15 {
-            return;
-        }
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let raw = v[v.len() / 2];
-        a.calibrated = true;
-        // в табло CS2 пинг примерно на 1 мс больше пинга Steam до релея
-        let mut m = self.cfg.v.get("auto_offsets").and_then(|v| v.as_object()).cloned().unwrap_or_default();
-        let fresh = (front + 1.0 - raw).clamp(-5.0, 40.0);
-        // усредняем с прошлыми катками в этом регионе, чтобы одна неудачная не сбивала поправку
-        let off = match m.get(&pop).and_then(|x| x.as_f64()) {
-            Some(old) => (old * 0.6 + fresh * 0.4).round(),
-            None => fresh.round(),
-        };
-        m.insert(pop.clone(), serde_json::json!(off));
-        self.cfg.set("auto_offsets", serde_json::Value::Object(m));
-        log(&format!("автокалибровка: {pop} — Steam {front:.0} мс, NetMeter {raw:.0} мс → поправка {off:+.0}"));
         self.render();
     }
 
@@ -288,7 +343,9 @@ impl App {
         }
         let now = Instant::now();
         // CS2 с -condebug: маршрут катки берём прямо из её лога (точно и без прав администратора)
-        let cs2 = processes().into_iter().find(|p| p.2 == "cs2.exe").map(|p| p.0);
+        let procs = processes();
+        if procs.is_empty() { return; }
+        let cs2 = procs.iter().find(|p| p.2 == "cs2.exe").map(|p| p.0);
         if let Some(pid) = cs2 {
             for ev in self.auto.log.poll(pid) {
                 match ev {
@@ -300,7 +357,6 @@ impl App {
                     }
                 }
             }
-            self.auto_calibrate();
             if self.auto.active.as_ref().map_or(false, |a| a.from_log) {
                 let (st, ms) = { let p = self.ping.lock().unwrap(); (p.status, p.ms) };
                 if let Some(a) = self.auto.active.as_mut() {
@@ -311,16 +367,20 @@ impl App {
                 return; // маршрут известен точно — слушать трафик не нужно
             }
             if !self.auto.log.found() && self.auto.active.is_none() && self.auto.note.is_empty() {
-                self.auto.note = "для точного пинга в CS2 добавь -condebug в параметры запуска игры".into();
+                self.auto.note = "Для CS2 доступен сетевой замер. Данных о маршруте Steam пока нет.".into();
             }
         } else if self.auto.active.as_ref().map_or(false, |a| a.from_log) {
             self.auto_restore("игра закрыта");
             return;
         }
-        // результат прослушки
+        // Не применять результат, если за время замера игрок сменил цель или закрыл игру.
         let got = self.auto.result.lock().unwrap().take();
-        if let Some((exe, pids, r)) = got {
-            self.auto_result(exe, pids, r);
+        if let Some(sample) = got {
+            if self.auto.pending.take().as_ref() == Some(&sample.exe)
+                && self.auto.suppressed.as_ref() != Some(&sample.exe)
+                && procs.iter().any(|p| p.0 == sample.pid && p.2 == sample.exe) {
+                self.auto_result(sample);
+            }
         }
         // активный сервер: игра ещё жива? пинг вообще отвечает?
         if let Some(a) = self.auto.active.as_mut() {
@@ -328,13 +388,14 @@ impl App {
             if st == Status::Ok && ms.is_some() {
                 a.ok_seen = true;
             }
-            let alive = { let procs = processes(); a.pids.iter().any(|p| procs.iter().any(|x| x.0 == *p)) };
+            let alive = procs.iter().any(|p| p.0 == a.pid && p.2 == a.exe);
             if !alive {
                 self.auto_restore("игра закрыта");
                 self.auto.next = Some(now + Duration::from_secs(3));
                 return;
             }
-            if !a.ok_seen && a.since.elapsed() > Duration::from_secs(12) && st == Status::Lost {
+            // У GTA соединение может продолжаться, даже когда сервер не отвечает на ICMP.
+            if !gta(&a.exe) && !a.ok_seen && a.since.elapsed() > Duration::from_secs(12) && st == Status::Lost {
                 let addr = a.addr.clone();
                 self.auto.blacklist.insert(addr.clone());
                 self.auto_restore(&format!("сервер {addr} не отвечает на пинг"));
@@ -349,35 +410,27 @@ impl App {
             self.auto.next = Some(now + Duration::from_secs(10));
             return;
         }
-        // идёт катка — раз в 20 секунд проверяем, что сервер тот же
         if let Some(a) = self.auto.active.as_ref() {
-            let exe = a.exe.clone();
-            let procs = processes();
-            let pids: HashMap<u32, String> = a.pids.iter()
-                .filter_map(|p| procs.iter().find(|x| x.0 == *p).map(|x| (*p, x.2.clone()))).collect();
-            self.auto_start_capture(exe, pids);
-            self.auto.next = Some(now + Duration::from_secs(20));
+            let interval = if gta(&a.exe) { 10 } else { 20 };
+            self.auto_start_capture(a.exe.clone(), a.pid);
+            self.auto.next = Some(now + Duration::from_secs(interval));
             return;
         }
-        self.auto.next = Some(now + Duration::from_secs(4));
-        let Some((pid, exe)) = foreground() else { return };
+        self.auto.next = Some(now + Duration::from_secs(3));
         if let Some(sup) = &self.auto.suppressed {
-            if processes().iter().any(|p| &p.2 == sup) {
-                return;
-            }
+            if procs.iter().any(|p| &p.2 == sup) { return; }
             self.auto.suppressed = None;
         }
-        let is_game = KNOWN.contains(&exe.as_str())
-            || (!NOT_GAMES.contains(&exe.as_str()) && crate::fullscreen_app_active(self.widget));
-        if !is_game {
+        let Some((pid, exe)) = game_to_check(&procs, foreground(), crate::fullscreen_app_active(self.widget)) else {
             return;
-        }
-        let fam = family(pid, &exe);
-        self.auto_start_capture(exe, fam);
-        self.auto.next = Some(now + Duration::from_secs(10));
+        };
+        if gta(&exe) { self.auto.note = "Ищу сервер GTA 5 по трафику игры…".into(); }
+        self.auto_start_capture(exe, pid);
+        self.auto.next = Some(now + Duration::from_secs(8));
     }
 
-    fn auto_result(&mut self, exe: String, pids: Vec<u32>, r: Result<Vec<Found>, String>) {
+    fn auto_result(&mut self, sample: Capture) {
+        let Capture { exe, pid, result: r, saved } = sample;
         let items = match r {
             Ok(v) => v,
             Err(e) => {
@@ -389,28 +442,87 @@ impl App {
             .filter(|f| !ignored_port(f.port) && !game::is_cloudflare(f.ip)
                 && !self.auto.blacklist.contains(&format!("{}:{}", f.ip, f.port)))
             .collect();
-        let best = cands.iter().max_by_key(|f| f.n).copied();
-        match self.auto.active.as_ref() {
-            Some(a) => {
-                let cur = cands.iter().find(|f| format!("{}:{}", f.ip, f.port) == a.addr).map_or(0, |f| f.n);
-                if cur < 10 {
-                    match best.filter(|b| b.n >= MIN_PACKETS) {
-                        Some(b) => {
-                            // перекинуло на другой сервер (новая катка)
-                            let b = b.clone();
-                            self.auto.active = None;
-                            self.auto_activate(exe, pids, &b);
-                        }
-                        None => self.auto_restore("катка закончилась"),
-                    }
+        let is_gta = gta(&exe);
+        let best = best_server(&cands, &saved, is_gta);
+        if let Some(a) = self.auto.active.as_mut() {
+            let cur = cands.iter().find(|f| format!("{}:{}", f.ip, f.port) == a.addr);
+            if let Some(f) = cur.filter(|f| f.n >= 10) {
+                a.quiet = 0;
+                if let Some(alias) = saved.get(&(f.ip, f.port)) { a.saved = Some(alias.clone()); }
+                let switch = is_gta && a.saved.is_none()
+                    && best.is_some_and(|b| saved.contains_key(&(b.ip, b.port)));
+                if !switch { return; }
+            } else if best.is_none() {
+                if !keep_after_gap(is_gta, &mut a.quiet) {
+                    self.auto_restore("игровой трафик прекратился");
                 }
-            }
-            None => {
-                if let Some(b) = best.filter(|b| b.n >= MIN_PACKETS) {
-                    let b = b.clone();
-                    self.auto_activate(exe, pids, &b);
-                }
+                return;
             }
         }
+        if let Some(b) = best {
+            self.auto_activate(exe, pid, b, saved.get(&(b.ip, b.port)).cloned());
+        } else if is_gta {
+            self.auto.note = "GTA 5 запущена. Жду подключения к игровому серверу.".into();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet_count(ip: Ipv4Addr, port: u16, n: u32) -> Found {
+        Found { ip, port, proc_: "gta5_enhanced.exe".into(), n, udp: true, cf: false, ms: String::new() }
+    }
+
+    #[test]
+    fn gta_in_background_or_rage_ui_uses_game_process() {
+        let procs = vec![(10, 0, "gta5_enhanced.exe".into()), (11, 10, "ragemp_game_ui.exe".into())];
+        for front in [None, Some((11, "ragemp_game_ui.exe".into())), Some((12, "netmeter.exe".into())),
+                      Some((15, "chrome.exe".into()))] {
+            assert_eq!(game_to_check(&procs, front, false), Some((10, "gta5_enhanced.exe".into())));
+        }
+        assert_eq!(game_to_check(&procs, Some((17, "cs2.exe".into())), false), Some((17, "cs2.exe".into())));
+        assert!(game_to_check(&procs[1..], Some((11, "ragemp_game_ui.exe".into())), true).is_none());
+    }
+
+    #[test]
+    fn require_both_address_and_port_and_actual_traffic() {
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let servers = vec![("Example RP".into(), "192.0.2.1:22005".into())];
+        let hits = [packet_count(ip, 22005, 15), packet_count(ip, 22006, 100),
+                    packet_count(Ipv4Addr::new(192, 0, 2, 2), 22005, 90)];
+        let saved = saved_servers(&servers, &hits);
+        assert!(saved.contains_key(&(ip, 22005)));
+        assert!(!saved.contains_key(&(ip, 22006)));
+        assert!(!saved.contains_key(&(hits[2].ip, 22005)));
+        assert_eq!(best_server(&hits.iter().collect::<Vec<_>>(), &saved, true).unwrap().port, 22005);
+        assert!(best_server(&[&packet_count(ip, 22005, 2)], &saved, true).is_none());
+        assert!(best_server(&[], &saved, true).is_none());
+    }
+
+    #[test]
+    fn brief_gap_keeps_game_target() {
+        let mut quiet = 0;
+        assert!(keep_after_gap(true, &mut quiet));
+        assert!(!keep_after_gap(true, &mut quiet));
+        assert!(!keep_after_gap(false, &mut 0));
+    }
+
+    #[test]
+    #[ignore = "Read-only replay of a local NetMeter detection, requires a running GTA client"]
+    fn replay_current_gta_session() {
+        let get = |key| std::env::var(key).unwrap();
+        let (pid, exe) = game_to_check(&processes(), Some((0, "netmeter.exe".into())), false).unwrap();
+        assert!(gta(&exe));
+        let dest = get("NM_TEST_ENDPOINT").parse::<std::net::SocketAddrV4>().unwrap();
+        let captured = packet_count(*dest.ip(), dest.port(), get("NM_TEST_COUNT").parse().unwrap());
+        let customs = vec![(get("NM_TEST_NAME"), get("NM_TEST_ADDR"))];
+        let saved = saved_servers(&customs, std::slice::from_ref(&captured));
+        let candidates = [&captured];
+        let hit = best_server(&candidates, &saved, true).unwrap();
+        let selected = saved.get(&(hit.ip, hit.port)).unwrap();
+        assert_eq!(selected, &customs[0]);
+        println!("Foreground NetMeter, game {exe} ({pid}), {} packets, selected {}", hit.n, selected.0);
     }
 }

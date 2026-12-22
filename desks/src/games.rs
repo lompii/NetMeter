@@ -27,7 +27,7 @@ const NOT_GAMES: &[&str] = &[
     "steam.exe", "applicationframehost.exe", "netmeter.exe", "searchhost.exe", "shellexperiencehost.exe",
     "startmenuexperiencehost.exe", "lockapp.exe", "mstsc.exe", "moonlight.exe", "code.exe", "devenv.exe",
     "powerpnt.exe", "winword.exe", "excel.exe", "acrobat.exe", "photoshop.exe", "taskmgr.exe",
-    "boostdesk.exe", "sounddesk.exe", "zapretdesk.exe", "replaydesk.exe", "translatedesk.exe",
+    "sounddesk.exe", "zapretdesk.exe", "replaydesk.exe", "translatedesk.exe",
 ];
 
 pub fn is_known(exe: &str) -> bool {

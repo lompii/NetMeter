@@ -58,6 +58,7 @@ static WIN: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Default)]
 struct Job {
+    id: usize,
     busy: bool,
     stage: String,
     src: String,
@@ -71,7 +72,7 @@ struct Job {
 }
 
 static JOB: Mutex<Job> = Mutex::new(Job {
-    busy: false, stage: String::new(), src: String::new(), dst: String::new(), from: String::new(), error: String::new(), fresh: false,
+    id: 0, busy: false, stage: String::new(), src: String::new(), dst: String::new(), from: String::new(), error: String::new(), fresh: false,
     at: None,
 });
 
@@ -87,6 +88,11 @@ pub fn target() -> String {
     if t.is_empty() { "ru".into() } else { t }
 }
 
+fn publish_state(h: HWND) {
+    let title = format!("TranslateDesk:{}:{}", live::on() as u8, target());
+    unsafe { SetWindowTextW(h, desk::util::w(&title).as_ptr()); }
+}
+
 fn main() {
     desk::util::set_app("TranslateDesk");
     if !single_instance(CLASS) {
@@ -100,6 +106,7 @@ fn main() {
     let autostart = std::env::args().any(|a| a == "--autostart");
     let host = host_window(CLASS, Box::new(host_proc));
     HOST.store(host as isize, Ordering::Relaxed);
+    publish_state(host);
     tray_add(host, &format!("Translate Desk — {}", hk_name(0)));
     let busy = register_all(host);
     if !busy.is_empty() {
@@ -114,6 +121,15 @@ fn main() {
 
 fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match m {
+        NET_ACTION => {
+            match wp {
+                1 => select_area(),
+                2 => from_clipboard(),
+                3 => toggle_live(),
+                _ => {}
+            }
+            Some(0)
+        }
         WM_HOTKEY => {
             match wp as i32 {
                 HK_AREA => select_area(),
@@ -157,9 +173,12 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             } else if wp == EV_LIVE_TOGGLE {
                 toggle_live();
             } else if wp == EV_LIVE {
+                publish_state(h);
                 if live::on() {
                     if let Some((r, t)) = live::OUT.lock().unwrap().take() {
-                        popup::show(r, &t, true);
+                        if t.is_empty() {
+                            if popup::is_live() { popup::close(); }
+                        } else { popup::show(r, &t, true); }
                     }
                 } else if popup::is_live() {
                     popup::close();
@@ -168,6 +187,7 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 select_area();
             } else if wp == EV_DONE {
                 let j = JOB.lock().unwrap().clone();
+                if j.busy || j.id != lp as usize { return Some(0); }
                 if !j.error.is_empty() {
                     notify(h, "Translate Desk", &j.error);
                 } else if !j.dst.is_empty() {
@@ -235,42 +255,48 @@ fn select_area() {
 fn from_clipboard() {
     match clipboard_text().filter(|t| !t.trim().is_empty()) {
         Some(t) => start_job("Перевожу…", None, move || Ok(t)),
-        None => {
-            JOB.lock().unwrap().error = "В буфере обмена нет текста.".into();
-            wake(EV_DONE);
-        }
+        None => start_job("Проверяю текст…", None, || Err("В буфере обмена нет текста.".into()))
     }
 }
 
 /// Получить текст (OCR или буфер) и перевести — в фоне.
 fn start_job(stage: &str, at: Option<RECT>, get: impl FnOnce() -> Result<String, String> + Send + 'static) {
-    {
+    let to = target();
+    let source = translate::source();
+    let chat = translate::chat();
+    let id = {
         let mut j = JOB.lock().unwrap();
-        if j.busy {
-            return;
-        }
+        j.id += 1;
         j.busy = true;
         j.stage = stage.into();
         j.error.clear();
         j.at = at;
-    }
+        j.id
+    };
     std::thread::spawn(move || {
+        // Если пользователь быстро меняет язык, в очереди остаётся только последний запрос.
+        static WORKER: Mutex<()> = Mutex::new(());
+        let _turn = WORKER.lock().unwrap();
+        if JOB.lock().unwrap().id != id { return; }
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         }
         let r = get().and_then(|src| {
-            JOB.lock().unwrap().stage = "Перевожу…".into();
-            let to = target();
-            translate::translate_smart(&src, &to).map(|(dst, from)| (src, dst, from))
+            let mut j = JOB.lock().unwrap();
+            if j.id != id { return Err(String::new()); }
+            j.stage = "Перевожу…".into();
+            drop(j);
+            translate::translate_smart(&src, &source, &to, chat).map(|(dst, from)| (src, dst, from))
         });
         let mut j = JOB.lock().unwrap();
+        if j.id != id { return; }
         j.busy = false;
         match r {
             Ok((src, dst, from)) => {
                 if cfg_b("auto_copy", true) {
                     desk::util::copy_text(&dst);
                 }
-                push_history(&src, &dst);
+                if cfg_b("keep_history", true) { push_history(&src, &dst, &to); }
                 j.src = src;
                 j.dst = dst;
                 j.from = from;
@@ -279,7 +305,8 @@ fn start_job(stage: &str, at: Option<RECT>, get: impl FnOnce() -> Result<String,
             Err(e) => j.error = e,
         }
         drop(j);
-        wake(EV_DONE);
+        let h = HOST.load(Ordering::Relaxed);
+        if h != 0 { unsafe { PostMessageW(h as HWND, WM_WAKE, EV_DONE, id as isize); } }
     });
 }
 
@@ -304,12 +331,21 @@ fn toggle_live() {
     }));
 }
 
-fn push_history(src: &str, dst: &str) {
+fn push_history(src: &str, dst: &str, to: &str) {
     let mut h: Vec<Value> = cfg_get("history").as_array().cloned().unwrap_or_default();
-    h.retain(|e| e["src"].as_str() != Some(src));
-    h.insert(0, json!({ "src": src, "dst": dst }));
-    h.truncate(20);
+    h.retain(|e| e["src"].as_str() != Some(src) || e["to"].as_str() != Some(to));
+    h.insert(0, json!({ "src": src, "dst": dst, "to": to }));
+    h.truncate(50);
     cfg_set("history", Value::Array(h));
+}
+
+fn history_matches(e: &Value, term: &str) -> bool {
+    term.is_empty() || ["src","dst"].iter().any(|k| e[*k].as_str().unwrap_or("").to_lowercase().contains(term))
+}
+
+fn replace_text(src: &str, dst: &str) {
+    let mut j = JOB.lock().unwrap();
+    *j = Job { id: j.id + 1, src: src.into(), dst: dst.into(), fresh: true, ..Job::default() };
 }
 
 fn one_line(s: &str, n: usize) -> String {
@@ -334,113 +370,132 @@ fn open_window() {
     let langs = ocr::languages();
     let mut tab = 0usize;
     let mut first = true;
+    let mut query = String::new();
+    let mut history_page = 0usize;
+    let mut settings_page = 0;
+    let mut copied = None::<std::time::Instant>;
     let mut capturing: Option<usize> = None;
-    let hwnd = ui::open_ex("Translate Desk", 620.0, 1000, false, Box::new(move |u| {
-        if take_keys() {
-            tab = 2;
-        }
-        let mut j = JOB.lock().unwrap().clone();
+    let hwnd = ui::open_ex("Translate Desk", 784.0, 1000, false, Box::new(move |u| {
+        if take_keys() { tab = 2; settings_page = 1; }
+        tab = u.studio(false, &["Перевод", "История", "Настройки"], tab);
+        u.set_min_h(u.s(510.));
+        let j = {
+            let mut job = JOB.lock().unwrap();
+            let snap = job.clone();
+            job.fresh = false;
+            snap
+        };
         if first || j.fresh {
             u.set_edit(201, &j.src);
             u.set_edit(202, &j.dst);
-            JOB.lock().unwrap().fresh = false;
-            j.fresh = false;
             first = false;
-        }
-        u.row(|u| {
-            if u.button(&format!("Выделить на экране   {}", hk_name(0)), true) {
-                wake(EV_SELECT); // после закрытия этого кадра — окно спрячется перед снимком
-            }
-            if u.button(&format!("Скопированное   {}", hk_name(1)), false) {
-                from_clipboard();
-            }
-        });
-        u.gap(6.0);
-        u.row(|u| {
-            if live::on() {
-                if u.button("■  Остановить живой перевод", true) {
-                    wake(EV_LIVE_TOGGLE);
-                }
-            } else if u.button(&format!("Живой перевод области   {}", hk_name(2)), false) {
-                wake(EV_LIVE_TOGGLE);
-            }
-        });
-        if live::on() {
-            u.gap(4.0);
-            u.text("Живой перевод включён: новые строки переводятся сами, с любого языка. Плашку можно перенести: Ctrl + правая кнопка мыши.", ui::GOOD);
-        }
-        u.gap(10.0);
-        if let Some(t) = u.tabs(&["Перевод", "История", "Настройки"], tab) {
-            tab = t;
         }
         match tab {
             0 => {
-                let from = if j.from.is_empty() { String::new() } else { format!("  ·  язык: {}", j.from) };
-                u.text(&format!("Текст{from}"), ui::DIM);
-                u.gap(2.0);
-                let src = u.area(201, &j.src, 6, false);
-                u.gap(8.0);
-                u.text("Перевести на", ui::DIM);
-                let tg = target();
-                let sel = translate::TARGETS.iter().position(|(c, _)| *c == tg);
-                let names: Vec<&str> = translate::TARGETS.iter().map(|(_, n)| *n).collect();
-                if let Some(i) = u.choice(&names, sel) {
-                    cfg_set("to", json!(translate::TARGETS[i].0));
-                    if !src.trim().is_empty() {
-                        translate_text(src.clone());
-                    }
+                let live = live::on();
+                let keys = [hk_name(0), hk_name(1), hk_name(2)];
+                match u.actions([(0,"Область экрана",&keys[0],false), (1,"Из буфера",&keys[1],false),
+                    (2,if live {"Остановить"} else {"Живой перевод"},&keys[2],live)]) {
+                    Some(0) => wake(EV_SELECT),
+                    Some(1) => from_clipboard(),
+                    Some(2) => wake(EV_LIVE_TOGGLE),
+                    _ => {}
                 }
-                u.gap(8.0);
-                let dst = u.area(202, &j.dst, 6, true);
-                u.gap(8.0);
-                if j.busy {
-                    u.text(&j.stage, ui::DIM);
-                } else if !j.error.is_empty() {
-                    u.text(&j.error, ui::BAD);
-                }
-                u.gap(4.0);
+                let chat = translate::chat();
+                let mut rerun = false;
                 u.row(|u| {
-                    if u.button("Перевести", true) && !src.trim().is_empty() {
-                        translate_text(src.clone());
+                    if let Some(i) = u.choice(&["Игровой чат", "Обычный текст"], Some((!chat) as usize)) {
+                        if chat != (i==0) {
+                            cfg_set("chat_mode", json!(i==0));
+                            rerun = true;
+                        }
                     }
-                    if u.button("Копировать перевод", false) {
-                        desk::util::copy_text(&dst);
-                    }
-                    if u.button("Копировать текст", false) {
-                        desk::util::copy_text(&src);
-                    }
-                    if u.button("Очистить", false) {
-                        let mut g = JOB.lock().unwrap();
-                        g.src.clear();
-                        g.dst.clear();
-                        g.from.clear();
-                        g.fresh = true;
-                    }
+                    u.text_right(if chat {"Сохраняем ники, время, ID и теги"} else {"Перевод целыми абзацами"}, ui::DIM);
                 });
+                u.gap(12.);
+                let (x,y) = u.pos();
+                let w = u.width;
+                let gap = u.s(12.);
+                let half = (w-gap)/2;
+                let mut sources = vec![("auto","Автоопределение")];
+                sources.extend(translate::TARGETS);
+                let original = if j.from.is_empty() { "Оригинал".into() } else { format!("Оригинал  ·  {}",j.from.to_uppercase()) };
+                u.set_area(x,y,half);
+                let (src,from) = u.language_panel(&original,&translate::source(),&sources,201,&j.src,false);
+                u.set_area(x+half+gap,y,w-half-gap);
+                let (dst,to) = u.language_panel("Перевод",&target(),&translate::TARGETS,202,&j.dst,true);
+                u.set_area(x,u.pos().1,w);
+                if let Some(code) = from { cfg_set("from_lang",json!(code)); rerun=true; }
+                if let Some(code) = to {
+                    cfg_set("to",json!(code));
+                    publish_state(HOST.load(Ordering::Relaxed) as HWND);
+                    rerun=true;
+                }
+                if rerun && !src.trim().is_empty() { translate_text(src.clone()); }
+                u.gap(13.);
+                u.row(|u| {
+                    if u.button("Перевести", true) && !src.trim().is_empty() { translate_text(src.clone()); }
+                    for (label,value) in [("Копировать перевод",&dst),("Копировать текст",&src)] {
+                        if u.button(label, false) && !value.is_empty() {
+                            desk::util::copy_text(value);
+                            copied = Some(std::time::Instant::now());
+                        }
+                    }
+                    if u.button("Очистить", false) { replace_text("", ""); }
+                    u.text_right(&format!("{} символов",src.chars().count()),ui::DIM);
+                });
+                u.gap(14.);
+                if j.busy { u.text(&j.stage, ui::DIM); }
+                else if !j.error.is_empty() { u.text(&j.error, ui::BAD); }
+                else if copied.is_some_and(|t| t.elapsed().as_secs()<2) { u.text("Скопировано",ui::GOOD); }
+                else if live { u.text("Живой перевод включён. Переместить плашку можно правой кнопкой мыши с зажатым Ctrl.", ui::GOOD); }
+                else { u.text("Текст распознаётся на компьютере. Для перевода текст отправляется в Google.", ui::DIM); }
             }
             1 => {
-                let h = cfg_get("history").as_array().cloned().unwrap_or_default();
-                if h.is_empty() {
-                    u.text("Здесь будут последние переводы.", ui::DIM);
+                let mut keep = cfg_b("keep_history", true);
+                if u.check("Сохранять последние 50 переводов на этом компьютере", &mut keep) {
+                    cfg_set("keep_history", json!(keep));
                 }
-                for e in h.iter().take(12) {
-                    let (s, d) = (e["src"].as_str().unwrap_or(""), e["dst"].as_str().unwrap_or(""));
-                    if u.list_row(&one_line(d, 46), &one_line(s, 22), ui::FG, false) {
-                        let mut g = JOB.lock().unwrap();
-                        g.src = s.into();
-                        g.dst = d.into();
-                        g.fresh = true;
-                        tab = 0;
+                let h = cfg_get("history");
+                let all = h.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if all.is_empty() {
+                    u.text(if keep { "История пока пуста." } else { "Новые переводы не сохраняются." }, ui::DIM);
+                } else {
+                    u.gap(5.);
+                    u.text("Поиск по оригиналу или переводу", ui::DIM);
+                    let term = u.edit(203, "", 0.).trim().to_lowercase();
+                    if term != query { query = term; history_page = 0; }
+                    let matches: Vec<_> = all.iter().filter(|e| history_matches(e, &query)).collect();
+                    let pages = matches.len().div_ceil(6).max(1);
+                    history_page = history_page.min(pages - 1);
+                    u.gap(6.);
+                    if matches.is_empty() { u.text("Совпадений нет.", ui::DIM); }
+                    for e in matches.iter().skip(history_page*6).take(6) {
+                        let (s,d) = (e["src"].as_str().unwrap_or(""), e["dst"].as_str().unwrap_or(""));
+                        let lang = e["to"].as_str().unwrap_or("").to_uppercase();
+                        let label = if lang.is_empty() { one_line(d,40) } else { format!("{lang}  ·  {}",one_line(d,36)) };
+                        if u.list_row(&label, &one_line(s,23), ui::FG, false) {
+                            replace_text(s,d);
+                            tab = 0;
+                        }
                     }
-                }
-                if !h.is_empty() {
-                    u.gap(8.0);
-                    if u.button("Очистить историю", false) {
-                        cfg_set("history", json!([]));
-                    }
+                    u.gap(8.);
+                    u.row(|u| {
+                        if history_page > 0 && u.button("Назад", false) { history_page -= 1; }
+                        if history_page+1 < pages && u.button("Дальше", false) { history_page += 1; }
+                        if u.button("Очистить историю", false)
+                            && ui::msg(u.hwnd, "Удалить всю историю переводов?", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                            cfg_set("history", json!([]));
+                            u.set_edit(203, "");
+                        }
+                    });
+                    u.text(&format!("Найдено {}  ·  Страница {} из {pages}", matches.len(), history_page+1), ui::DIM);
                 }
             }
             _ => {
+                if let Some(i)=u.choice(&["Экран и перевод", "Горячие клавиши и вид"],Some(settings_page)) {settings_page=i;}
+                u.gap(12.);
+                if settings_page==0 {
                 u.section("Язык текста на картинке");
                 let mut opts: Vec<String> = vec!["Авто (все языки сразу)".into()];
                 opts.extend(langs.iter().map(|(_, n)| n.clone()));
@@ -496,6 +551,7 @@ fn open_window() {
                 u.gap(2.0);
                 u.text("Плашка живого перевода пропускает клики сквозь себя — играть не мешает.", ui::DIM);
                 u.gap(12.0);
+                } else {
                 u.section("Горячие клавиши");
                 for (i, (_, key, def, what)) in HOTKEYS.iter().enumerate() {
                     if capturing == Some(i) {
@@ -541,6 +597,7 @@ fn open_window() {
                 }
                 u.gap(12.0);
                 u.text("Текст распознаётся на этом компьютере. Для перевода он отправляется в Google Translate.", ui::DIM);
+                }
             }
         }
         u.set_tick(if capturing.is_some() { 40 } else if j.busy { 150 } else { 1000 });

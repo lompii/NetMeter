@@ -264,15 +264,7 @@ pub fn page(u: &mut ui::Ui) -> bool {
     t.running
 }
 
-/// Отдельное окно (старый интерфейс) или страница главного окна.
+/// Открыть страницу теста скорости.
 pub fn open_window() {
-    if !crate::style::is_old() {
-        crate::mainwin::open(crate::mainwin::P_SPEED);
-        return;
-    }
-    ui::open("Тест скорости", 620.0, 1000, Box::new(move |u| {
-        let running = page(u);
-        u.set_tick(if running { 150 } else { 1000 });
-        true
-    }));
+    crate::mainwin::open(crate::mainwin::P_SPEED);
 }

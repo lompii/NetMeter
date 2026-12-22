@@ -65,10 +65,7 @@ impl Config {
         self.v.insert(k.to_string(), val);
         self.save();
     }
-    /// Стандартная поправка для серверов CS2, если пользователь не подгонял регион сам.
-pub const CS2_DEFAULT_OFFSET: f64 = 12.0;
-
-/// Поправка к пингу для региона CS2 (подгонка под игру).
+    /// Только явные пользовательские поправки. Старые автоматические оценки не применяем.
     pub fn offset_for(&self, code: &str, is_region: bool) -> f64 {
         if !is_region {
             return 0.0;
@@ -76,15 +73,7 @@ pub const CS2_DEFAULT_OFFSET: f64 = 12.0;
         if let Some(o) = self.v.get("ping_offsets").and_then(|m| m.get(code)).and_then(|x| x.as_f64()) {
             return o; // подогнано вручную
         }
-        if let Some(o) = self.v.get("auto_offsets").and_then(|m| m.get(code)).and_then(|x| x.as_f64()) {
-            return o; // автокалибровка по логу CS2
-        }
-        match self.f("ping_offset") {
-            Some(o) if o != 0.0 => o,
-            // по умолчанию: табло CS2 показывает примерно на 12 мс больше чистого пинга до релея Valve
-            // (обработка тиков сервера и сеть Valve) — так цифры совпадают с игрой без настройки
-            _ => Self::CS2_DEFAULT_OFFSET,
-        }
+        self.f("ping_offset").unwrap_or(0.0)
     }
     /// Свои адреса: [(название, адрес)].
     pub fn custom_targets(&self) -> Vec<(String, String)> {
@@ -140,15 +129,34 @@ impl Usage {
                 let Ok(luid) = k.parse::<u64>() else { continue };
                 let (Some(r0), Some(t0)) = (v[0].as_u64(), v[1].as_u64()) else { continue };
                 if let Some((r, t)) = now.get(&luid) {
-                    // счётчик меньше сохранённого — адаптер переподключали, такого не считаем
-                    if *r >= r0 && *t >= t0 {
-                        rx += r - r0;
-                        tx += t - t0;
-                    }
+                    rx += r.saturating_sub(r0);
+                    tx += t.saturating_sub(t0);
                 }
             }
         }
         (rx, tx)
+    }
+
+    /// Закрытый период заканчивается на стартовом снимке. Скорости считаем только после него.
+    pub fn sample(&mut self, day: &str, prev: &std::collections::HashMap<u64, (u64, u64)>,
+                  cur: &std::collections::HashMap<u64, (u64, u64)>, boot: u64, elapsed: f64, first: bool) -> (f64, f64) {
+        let (miss_rx, miss_tx) = if first {
+            self.missed(if prev.is_empty() { cur } else { prev }, boot)
+        } else {
+            (0, 0)
+        };
+        let (mut rx, mut tx) = (0, 0);
+        for (k, (r, t)) in cur {
+            if let Some((r0, t0)) = prev.get(k) {
+                rx += r.saturating_sub(*r0);
+                tx += t.saturating_sub(*t0);
+            }
+        }
+        let speed = (rx as f64 / elapsed, tx as f64 / elapsed);
+        self.add(day, rx + miss_rx, tx + miss_tx, speed.0, speed.1);
+        // Любое сохранение, в том числе при выходе, содержит согласованные итоги и счётчики.
+        self.remember(cur, boot);
+        speed
     }
 
     pub fn add(&mut self, day: &str, rx: u64, tx: u64, down: f64, up: f64) {
@@ -171,5 +179,38 @@ impl Usage {
                 d.get(0).and_then(|x| x.as_f64()).unwrap_or(0.0) + d.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0)
             }).sum()
         }).unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn restart_counts_offline_and_first_interval_once() {
+        let mut u = Usage { path: PathBuf::new(), v: json!({"days": {}, "peaks": {}}) };
+        let snapshot = |r, t| HashMap::from([(7u64, (r, t))]);
+        u.remember(&snapshot(100, 50), 1234);
+        let speed = u.sample("day", &snapshot(130, 60), &snapshot(150, 70), 1234, 2.0, true);
+        assert_eq!(speed, (10.0, 5.0));
+        assert_eq!(u.day_total("day"), 70.0);
+        u.sample("day", &snapshot(150, 70), &snapshot(170, 90), 1234, 1.0, false);
+        assert_eq!(u.day_total("day"), 110.0);
+        assert_eq!(u.missed(&snapshot(170, 90), 1234), (0, 0));
+        assert_eq!(u.missed(&snapshot(171, 95), 9999), (0, 0));
+        assert_eq!(u.missed(&snapshot(0, 95), 1234), (0, 5));
+        u.sample("day", &HashMap::new(), &snapshot(172, 92), 1234, 1.0, true);
+        assert_eq!(u.day_total("day"), 114.0);
+    }
+
+    #[test]
+    fn only_manual_offsets_change_readings() {
+        let mut cfg = Config { v: Map::new(), path: PathBuf::new() };
+        cfg.v.insert("auto_offsets".into(), json!({"sto":11}));
+        assert_eq!(cfg.offset_for("sto", true), 0.0);
+        cfg.v.insert("ping_offsets".into(), json!({"sto":-3}));
+        assert_eq!(cfg.offset_for("sto", true), -3.0);
+        assert_eq!(cfg.offset_for("sto", false), 0.0);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "desks"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 build = "build.rs"
 
@@ -15,10 +15,6 @@ path = "src/bin/replaydesk/main.rs"
 [[bin]]
 name = "TranslateDesk"
 path = "src/bin/translatedesk/main.rs"
-
-[[bin]]
-name = "BoostDesk"
-path = "src/bin/boostdesk/main.rs"
 
 [[bin]]
 name = "SoundDesk"

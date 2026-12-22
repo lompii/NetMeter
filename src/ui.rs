@@ -51,6 +51,8 @@ struct Form {
     ui: Option<UiFn>,
     edits: HashMap<u32, HWND>,
     fonts: Fonts,
+    font_style: &'static str,
+    dark: BOOL,
     hits: Vec<RECT>,
     width: i32,
     height: i32,
@@ -140,6 +142,40 @@ fn mkfont(pt: f64, bold: bool) -> HFONT {
     }
 }
 
+impl Fonts {
+    fn current() -> Self {
+        Self { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) }
+    }
+
+    fn release(self) {
+        unsafe {
+            for f in [self.norm, self.bold, self.big] {
+                if !f.is_null() { DeleteObject(f); }
+            }
+        }
+    }
+}
+
+impl Form {
+    /// Обновление до начала нового кадра, когда старые шрифты уже не выбраны в DC.
+    fn sync_appearance(&mut self, hwnd: HWND) {
+        let style = crate::style::get().key;
+        if self.font_style != style {
+            let old = std::mem::replace(&mut self.fonts, Fonts::current());
+            for &edit in self.edits.values() {
+                unsafe { SendMessageW(edit, WM_SETFONT, self.fonts.norm as usize, 0); }
+            }
+            self.font_style = style;
+            old.release();
+        }
+        let dark = (!crate::theme::light()) as BOOL;
+        if self.dark != dark {
+            unsafe { DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4); }
+            self.dark = dark;
+        }
+    }
+}
+
 /// Открыть окно. `width` — ширина содержимого в «логических» пикселях, `tick_ms` — как часто перерисовывать.
 pub fn open(title: &str, width: f64, tick_ms: u32, ui: UiFn) -> HWND {
     open_ex(title, width, tick_ms, true, ui)
@@ -176,8 +212,9 @@ pub fn open_ex(title: &str, width: f64, tick_ms: u32, topmost: bool, ui: UiFn) -
         let dark: BOOL = (!crate::theme::light()) as BOOL;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4);
         set_icon(hwnd, PAL.with(|p| p.get().3));
-        let fonts = Fonts { norm: mkfont(9.0, false), bold: mkfont(9.0, true), big: mkfont(16.0, true) };
+        let fonts = Fonts::current();
         FORMS.with(|m| m.borrow_mut().insert(hwnd as isize, Form {
+            font_style: crate::style::get().key, dark,
             ui: Some(ui), edits: HashMap::new(), fonts, hits: Vec::new(), width: cw, height: 0,
             last: std::ptr::null_mut(), scroll: 0,
         }));
@@ -210,6 +247,7 @@ fn run(hwnd: HWND, paint: Option<HDC>, click: Option<(i32, i32)>) {
         FORMS.with(|m| m.borrow_mut().insert(key, form));
         return;
     };
+    form.sync_appearance(hwnd);
     let keep;
     unsafe {
         let wdc = GetDC(hwnd);
@@ -407,9 +445,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 PostQuitMessage(0);
             }
             if let Some(f) = FORMS.with(|m| m.borrow_mut().remove(&(hwnd as isize))) {
-                DeleteObject(f.fonts.norm);
-                DeleteObject(f.fonts.bold);
-                DeleteObject(f.fonts.big);
+                f.fonts.release();
                 if !f.last.is_null() {
                     DeleteObject(f.last);
                 }
@@ -810,12 +846,19 @@ impl Ui {
             self.fill(x, y, x + self.s(3.0), y + h, acc);
         }
         let ty = y + (h - th) / 2;
-        self.draw(x + self.s(12.0), ty, left, Font::Bold, FG);
         let (pw, _) = self.measure(pct, Font::Norm);
         let px = x + self.width - self.s(12.0) - self.s(44.0).max(pw);
         self.draw(x + self.width - self.s(12.0) - pw, ty, pct, Font::Norm, DIM);
         let (sw, _) = self.measure(size, Font::Bold);
-        self.draw(px - self.s(14.0) - sw, ty, size, Font::Bold, FG);
+        let amount_x = px - self.s(14.0) - sw;
+        self.draw(amount_x, ty, size, Font::Bold, FG);
+        let mut label = left.to_string();
+        let room = amount_x - x - self.s(24.0);
+        if self.measure(&label, Font::Bold).0 > room {
+            while !label.is_empty() && self.measure(&format!("{label}…"), Font::Bold).0 > room { label.pop(); }
+            label.push('…');
+        }
+        self.draw(x + self.s(12.0), ty, &label, Font::Bold, FG);
     }
 
     /// Иконка из ресурсов exe.

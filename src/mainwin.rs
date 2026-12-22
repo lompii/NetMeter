@@ -9,7 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::stats::Hit;
 use crate::{ui, with_app};
 
-pub const PAGES: [&str; 15] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система", "Zapret", "Клипы", "Перевод", "Игровой режим", "Звук", "Тест скорости"];
+pub const PAGES: [&str; 14] = ["Обзор", "Трафик", "Кто в сети", "Виджет", "Пинг", "Оверлей", "Оформление", "Инструменты", "Система", "Zapret", "Клипы", "Перевод", "Звук", "Тест скорости"];
 pub const P_OVERVIEW: usize = 0;
 pub const P_APPS: usize = 1;
 pub const P_LAN: usize = 2;
@@ -18,9 +18,8 @@ pub const P_SETTINGS: usize = 3;
 pub const P_ZAPRET: usize = 9;
 pub const P_REPLAY: usize = 10;
 pub const P_TRANSLATE: usize = 11;
-pub const P_BOOST: usize = 12;
-pub const P_SOUND: usize = 13;
-pub const P_SPEED: usize = 14;
+pub const P_SOUND: usize = 12;
+pub const P_SPEED: usize = 13;
 
 static WIN: AtomicIsize = AtomicIsize::new(0);
 static HOST: AtomicIsize = AtomicIsize::new(0);
@@ -56,14 +55,10 @@ pub fn open(page: usize) {
     }
 }
 
-/// Закрыть и открыть заново (сменилась тема или интерфейс — новые шрифты и шапка).
-pub fn restart(page: usize) {
+/// Обновляем содержимое без смены HWND, фокуса, страницы и прокрутки.
+pub fn refresh() {
     if let Some(h) = alive() {
-        WIN.store(0, Ordering::Relaxed);
-        unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
-        if !crate::style::is_old() {
-            open(page);
-        }
+        ui::invalidate(h);
     }
 }
 
@@ -73,38 +68,21 @@ pub fn is_open() -> bool {
 
 /// Создать окно (вызывается из обработчика сообщений программы, App свободен).
 pub fn create(page: usize) {
-    if crate::style::is_old() {
-        // старый интерфейс — отдельные окна, как раньше
-        match page {
-            P_OVERVIEW => { with_app(|a| a.open_stats()); }
-            P_APPS => crate::apps::open_window(),
-            P_LAN => crate::lan::open_window(),
-            P_SPEED => crate::speedwin::open_window(),
-            P_ZAPRET | P_REPLAY | P_TRANSLATE | P_BOOST | P_SOUND => crate::settings::open(4),
-            _ => crate::settings::open(page - P_SETTINGS),
-        }
-        return;
-    }
     if let Some(h) = alive() {
         REQ.store(page, Ordering::Relaxed);
         unsafe { SetForegroundWindow(h) };
         return;
     }
-    let festive = with_app(|a| a.theme.festive()).unwrap_or(false);
-    let theme_key = with_app(|a| a.theme.key).unwrap_or("classic");
-    let win_bg = with_app(|a| a.wt().bg).unwrap_or(0x1b1f25);
     let mut page = page.min(PAGES.len() - 1);
-    let mut reopen = false;
     let mut period = 0usize;
     let mut lan = crate::lan::LanPage::default();
     let mut banner: Option<crate::banner::Banner> = None;
-    let mut last_h = 0i32;
-    let mut cur_tick = if festive { 80 } else { 1000 };
-    let base_tick = if festive { 80 } else { 1000 };
+    let initial_tick = with_app(|a| if a.theme.festive() { 90 } else { 1000 }).unwrap_or(1000);
+    let mut cur_tick = initial_tick;
     let sc0 = ui::scale();
     let ow0 = with_app(|a| a.overview_size().0).unwrap_or((928.0 * sc0) as i32);
     let width = ((200.0 * sc0 + ow0 as f64 + 32.0 * sc0) / sc0).max(1000.0);
-    let hwnd = ui::open_ex("NetMeter", width, if festive { 80 } else { 1000 }, false, Box::new(move |u| {
+    let hwnd = ui::open_ex("NetMeter", width, initial_tick, false, Box::new(move |u| {
         let r = REQ.swap(usize::MAX, Ordering::Relaxed);
         if r != usize::MAX {
             page = r.min(PAGES.len() - 1);
@@ -112,18 +90,19 @@ pub fn create(page: usize) {
         let sc = ui::scale();
         let s = |v: f64| (v * sc).round() as i32;
         let (fw, pad) = (u.form_w(), u.pad());
-        let ban = if festive { s(56.0) } else { 0 };
+        let ban = s(crate::banner::HEIGHT);
         // прокрутка: шапка и меню слева стоят на месте, крутится только страница справа
         let sy = u.scroll();
         let vh = u.view_h();
         let side = s(200.0);
-        let Some((ow, oh)) = with_app(|a| a.overview_size()) else { u.skip(); return true };
+        let Some((oh, theme, win_bg)) = with_app(|a| (a.overview_size().1, a.theme, a.wt().bg))
+            else { u.skip(); return true };
+        let style = crate::style::get().key;
         let nav_min = s(150.0) + PAGES.len() as i32 * s(38.0) + s(110.0);
-        let _ = (oh, last_h);
         // меню — на всю видимую высоту окна (и не короче, чем нужно пунктам)
         let nav_h = nav_min.max(vh - ban);
         let nav_y = ban + sy;
-        let mut want = base_tick;
+        let mut want = if theme.festive() { 90 } else { 1000 };
         let mouse = u.mouse();
         let Some(nav_hit) = with_app(|a| {
             u.canvas(|dc| a.side_nav_into(dc, 0, nav_y, side, nav_h, page, &PAGES, mouse))
@@ -149,7 +128,6 @@ pub fn create(page: usize) {
                     return true;
                 };
                 u.add_y(oh);
-                let _ = ow;
                 match hit {
                     Some(Hit::Apps) => page = P_APPS,
                     Some(h) => crate::stats::on_click(u.hwnd, h),
@@ -172,17 +150,15 @@ pub fn create(page: usize) {
                     want = want.min(150); // цифры и график по ходу замера
                 }
             }
-            P_REPLAY | P_TRANSLATE | P_BOOST | P_SOUND => {
+            P_REPLAY | P_TRANSLATE | P_SOUND => {
                 let e = match page {
                     P_REPLAY => &crate::extras::REPLAY,
                     P_TRANSLATE => &crate::extras::TRANSLATE,
-                    P_BOOST => &crate::extras::BOOST,
                     _ => &crate::extras::SOUND,
                 };
                 match page {
                     P_REPLAY => crate::settings::replay_body(u),
                     P_TRANSLATE => crate::settings::translate_body(u),
-                    P_BOOST => crate::settings::boost_body(u),
                     _ => crate::settings::sound_body(u),
                 }
                 if crate::extras::dl(e).running {
@@ -198,18 +174,23 @@ pub fn create(page: usize) {
             }
             _ => {
                 let Some(snap) = crate::settings::snap() else { u.skip(); return true };
-                crate::settings::tab_body(u, page - P_SETTINGS, &snap, &mut reopen);
+                crate::settings::tab_body(u, page - P_SETTINGS, &snap);
+                // Клик обрабатывался с прежними шрифтами и палитрой. Оставляем
+                // последний цельный кадр до следующего WM_PAINT с новым оформлением.
+                if style != crate::style::get().key || with_app(|a| a.theme.key) != Some(theme.key) {
+                    u.skip();
+                    return true;
+                }
             }
         }
         if want != cur_tick {
             cur_tick = want;
             u.set_tick(want);
         }
-        last_h = u.pos().1 + pad;
         u.set_min_h(ban + nav_min);
         // шапка — поверх всего, вверху видимой части
-        if festive {
-            let b = banner.get_or_insert_with(|| crate::banner::Banner::new(theme_key, fw, ban, sc).styled(crate::style::get().key, win_bg));
+        {
+            let b = crate::banner::Banner::current(&mut banner, theme.key, fw, ban, style, win_bg);
             b.tick();
             u.canvas::<()>(|dc| unsafe {
                 use windows_sys::Win32::Graphics::Gdi::*;
@@ -228,12 +209,6 @@ pub fn create(page: usize) {
                 }
                 Vec::new()
             });
-        }
-        if reopen {
-            // сменился интерфейс — окно заново, уже с новыми шрифтами (или старое окно настроек)
-            WIN.store(0, Ordering::Relaxed);
-            with_app(|a| a.post_form(crate::ID_SETTINGS_LOOK));
-            return false;
         }
         true
     }));

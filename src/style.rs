@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Интерфейс окон NetMeter: «старый» (как было) и пять новых — Графит, Неон, Светлый, HUD, Терминал.
+//! Интерфейсы окон NetMeter.
 //! Стиль задаёт цвета окон и меню, шрифт, акцентный цвет, вид заголовков разделов и главных кнопок.
 //! Виджет на панели задач и его темы от стиля не зависят.
 
@@ -29,9 +29,7 @@ const fn t(key: &'static str, label: &'static str, bg: u32, card: u32, line: u32
             m_bg, m_fg, m_hover, m_line, m_acc }
 }
 
-pub static STYLES: [Style; 5] = [
-    Style { key: "", label: "Старый", theme: None, font: "Segoe UI", font_b: "Segoe UI Semibold", bold_w: 600,
-            accent: 0x4fc3f7, primary: 0x2e7d32, title: 0 },
+pub static STYLES: [Style; 4] = [
     Style { key: "graphite", label: "Графит",
             theme: Some(t("graphite", "Графит", 0x0f1115, 0x1b1f25, 0x262a31, 0x5fb4ff, 0x272c34,
                           0x15181d, 0xe8eaed, 0x1f3a55, 0x262a31, 0x5fb4ff)),
@@ -52,18 +50,29 @@ pub static STYLES: [Style; 5] = [
 
 static CUR: AtomicUsize = AtomicUsize::new(0);
 
+fn index(key: &str) -> usize {
+    STYLES.iter().position(|s| s.key == key).unwrap_or(0)
+}
+
+#[test]
+fn appearance_migration() {
+    assert_eq!(STYLES[index("")].key, "graphite");
+    assert_eq!(STYLES[index("old")].key, "graphite");
+    assert_eq!(crate::theme::get("custom").key, "classic");
+    for style in &STYLES {
+        assert_eq!(STYLES[index(style.key)].key, style.key);
+    }
+    for t in &crate::theme::THEMES {
+        assert_eq!(crate::theme::get(t.key).key, t.key);
+    }
+}
+
 pub fn set(key: &str) {
-    // «Светлый» интерфейс убран: вместо него Графит (светлые окна — тема «Светлая»)
-    let key = if key == "fluent" { "graphite" } else { key };
-    CUR.store(STYLES.iter().position(|s| s.key == key).unwrap_or(0), Ordering::Relaxed);
+    CUR.store(index(key), Ordering::Relaxed);
 }
 
 pub fn get() -> &'static Style {
     &STYLES[CUR.load(Ordering::Relaxed)]
-}
-
-pub fn is_old() -> bool {
-    CUR.load(Ordering::Relaxed) == 0
 }
 
 pub fn face(bold: bool) -> &'static str {

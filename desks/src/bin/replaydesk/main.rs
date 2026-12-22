@@ -51,7 +51,10 @@ fn publish_state() {
     let h = HOST.load(Ordering::Relaxed);
     if h != 0 {
         let st = engine::status();
-        let t = format!("ReplayDesk:{}:{}", st.running as u8, engine::recording().is_some() as u8);
+        let [short, long] = engine::lengths();
+        let ready = if st.running { (engine::buffered() as u32).min(long) } else { 0 };
+        let t = format!("ReplayDesk:{}:{}:{short}:{long}:{ready}:{}", st.running as u8,
+                        engine::recording().is_some() as u8, st.saving as u8);
         unsafe { SetWindowTextW(h as HWND, desk::util::w(&t).as_ptr()) };
     }
 }
@@ -131,12 +134,22 @@ fn main() {
 
 fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match m {
+        NET_ACTION => {
+            match wp {
+                1 | 2 if engine::status().running => engine::save(engine::lengths()[wp - 1]),
+                3 => shell_open(&engine::clips_dir().display().to_string()),
+                _ => {}
+            }
+            publish_state();
+            redraw();
+            Some(0)
+        }
         WM_HOTKEY if wp as i32 == HK_REC => {
             toggle_record();
             Some(0)
         }
         WM_HOTKEY => {
-            let secs = if wp as i32 == HK_60 { 60 } else { 30 };
+            let secs = engine::lengths()[(wp as i32 == HK_60) as usize];
             if engine::status().running {
                 engine::save(secs);
             } else {
@@ -149,11 +162,14 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_window(0),
                 WM_RBUTTONUP => {
                     let run = engine::status().running;
+                    let [short, long] = engine::lengths();
+                    let quick = format!("Сохранить {short} с");
+                    let full = format!("Сохранить {long} с");
                     let id = tray_menu(h, &[
                         (1, "Открыть Replay Desk"),
                         (0, ""),
-                        (2, if run { "Сохранить 30 секунд" } else { "Начать буфер" }),
-                        (3, if run { "Сохранить 60 секунд" } else { "" }),
+                        (2, if run { quick.as_str() } else { "Начать буфер" }),
+                        (3, if run { full.as_str() } else { "" }),
                         (6, if engine::recording().is_some() { "Остановить запись видео" } else { "Записать видео" }),
                         (4, if run { "Остановить буфер" } else { "" }),
                         (5, "Папка с клипами"),
@@ -162,9 +178,9 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     ].into_iter().filter(|(id, t)| *id == 0 || !t.is_empty()).collect::<Vec<_>>());
                     match id {
                         1 => open_window(0),
-                        2 if run => engine::save(30),
+                        2 if run => engine::save(short),
                         2 => start_buffer(),
-                        3 => engine::save(60),
+                        3 => engine::save(long),
                         4 => {
                             std::thread::spawn(|| {
                                 engine::stop();
@@ -197,7 +213,7 @@ fn host_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                             cloud::upload(p);
                             notify(h, "Клип сохранён", &format!("{name}\nЗагружаю в облако…"));
                         } else {
-                            notify(h, "Клип сохранён", &name);
+                            notify(h, "Клип сохранён", &format!("{} с · {name}", engine::status().saved_secs));
                         }
                     }
                 }
@@ -291,81 +307,70 @@ fn open_window(tab: usize) {
     let mut cloud_msg = String::new();
     let mut capturing: Option<usize> = None;
     let mut wins: Vec<String> = Vec::new();
-    let hwnd = ui::open_ex("Replay Desk", 560.0, 500, false, Box::new(move |u| {
+    let mut settings_page = 0;
+    let mut library_page = 0usize;
+    let mut copied = None::<std::time::Instant>;
+    let mut library = Vec::new();
+    let mut refreshed = None::<std::time::Instant>;
+    let hwnd = ui::open_ex("Replay Desk", 784.0, 500, false, Box::new(move |u| {
         if take_keys() {
             TAB.store(2, Ordering::Relaxed);
+            settings_page = 0;
         }
         let want = TAB.swap(-1, Ordering::Relaxed);
         if want >= 0 {
             tab = want as usize;
         }
         let st = engine::status();
-        // ---------- шапка: состояние
-        let (dot, col, line) = if st.running {
-            ("●  Буфер записывается", ui::GOOD,
-             format!("накоплено {} · кодирует {}", mmss(engine::buffered().min(cfg_n("max_len", 60.0).max(60.0) + 10.0)),
-                     engine::encoder_label(&st.encoder)))
-        } else {
-            ("○  Буфер выключен", ui::DIM, "Нажми «Начать буфер» — и последние секунды экрана всегда можно сохранить.".into())
-        };
+        let [short, long] = engine::lengths();
+        tab = u.studio(true,&["Клипы", "Запись", "Настройки", "Облако"],tab);
+        u.set_min_h(u.s(510.));
         let rec = engine::recording();
-        if let Some(secs) = rec {
-            u.text(&format!("●  Идёт запись видео  {}", mmss(secs)), ui::BAD);
-        } else {
-            u.text(dot, col);
-        }
-        u.gap(2.0);
-        u.text(&line, ui::DIM);
-        if st.running {
-            u.gap(2.0);
-            u.text("Буфер пишет экран всё время — и когда окно закрыто (значок в трее). Не нужен в игре — «Остановить буфер» или ПКМ по значку → «Выход».", ui::DIM);
-        }
-        u.gap(10.0);
-        u.row(|u| {
-            if rec.is_some() {
-                if u.button("■  Остановить запись", true) {
-                    toggle_record();
-                }
-            } else if u.button("●  Записать видео", !st.running) {
-                toggle_record();
-            }
-            if st.running {
-                if u.button("Сохранить 30 с", true) {
-                    engine::save(30);
-                }
-                if u.button("Сохранить 60 с", true) {
-                    engine::save(60);
-                }
-                if u.button("Остановить", false) {
-                    std::thread::spawn(|| {
-                        engine::stop();
-                        wake(EV_REDRAW);
-                    });
-                }
-            } else if u.button("Начать буфер", false) {
-                start_buffer();
-            }
-        });
-        if engine::EXPORTING.load(Ordering::Relaxed) {
-            u.gap(6.0);
-            u.text("Сохраняю видео…", ui::DIM);
-        }
-        if st.saving {
-            u.gap(6.0);
-            u.text("Сохраняю клип…", ui::DIM);
-        }
-        if !st.error.is_empty() {
-            u.gap(6.0);
-            u.text(&st.error, ui::BAD);
-        }
-        u.gap(12.0);
-        if let Some(t) = u.tabs(&["Клипы", "Запись", "Настройки", "Облако"], tab) {
-            tab = t;
-        }
         match tab {
-            // ---------- клипы
             0 => {
-                let clips = engine::recent(8);
+                let ready = if st.running { (engine::buffered() as u32).min(long) } else { 0 };
+                let desc = if let Some(t) = rec {
+                    format!("{}  ·  {}", mmss(t),engine::encoder_label(&st.encoder))
+                } else if st.running {
+                    format!("Доступно {ready} из {long} с  ·  {}  ·  Захват продолжается при закрытом окне",engine::encoder_label(&st.encoder))
+                } else {
+                    "Включи буфер, чтобы сохранять последние секунды игры.".into()
+                };
+                if u.buffer_panel(ready,long,st.running,rec.is_some(),&desc) {
+                    if st.running {
+                        std::thread::spawn(|| { engine::stop(); wake(EV_REDRAW); });
+                    } else {start_buffer();}
+                }
+                let keys=[hk_name(0),hk_name(1),hk_name(2)];
+                let quick=format!("Клип {short} с");
+                let full=format!("Клип {long} с");
+                let hit=u.actions([(3,&quick,&keys[0],false),(3,&full,&keys[1],false),
+                    (4, if rec.is_some() {"Стоп"} else {"Записать видео"},&keys[2],rec.is_some())]);
+                match hit {
+                    Some(i @ 0..=1) if st.running && !st.saving => engine::save([short,long][i]),
+                    Some(0 | 1) if !st.running => notify(HOST.load(Ordering::Relaxed) as HWND, "Replay Desk", "Сначала включи буфер."),
+                    Some(2) => toggle_record(),
+                    _ => {}
+                }
+                if engine::EXPORTING.load(Ordering::Relaxed) {u.text("Сохраняю видео…",ui::DIM);}
+                if st.saving {u.text("Дожидаюсь последнего фрагмента и сохраняю клип…",ui::GOOD);}
+                if !st.error.is_empty() {u.text(&st.error,ui::BAD);}
+                if refreshed.is_none_or(|t| t.elapsed().as_secs()>=2) {
+                    library = engine::recent(96);
+                    refreshed=Some(std::time::Instant::now());
+                }
+                let pages=library.len().div_ceil(4).max(1);
+                library_page=library_page.min(pages-1);
+                u.row(|u|{
+                    if u.button("Папка с клипами", false) {
+                        shell_open(&engine::clips_dir().display().to_string());
+                    }
+                    if library_page>0 && u.button("Назад",false) {library_page-=1;}
+                    if library_page+1<pages && u.button("Дальше",false) {library_page+=1;}
+                    if copied.is_some_and(|t|t.elapsed().as_secs()<2) {u.text_right("Путь скопирован",ui::GOOD);}
+                    else {u.text_right(&format!("Недавние записи   ·   {} из {pages}",library_page+1),ui::DIM);}
+                });
+                u.gap(9.);
                 let up = cloud::UP.lock().unwrap().clone();
                 if up.busy {
                     u.text(&format!("Загружаю в облако: {}", up.file), ui::FG);
@@ -383,40 +388,25 @@ fn open_window(tab: usize) {
                     u.text(&format!("Не удалось загрузить: {}", up.error), ui::BAD);
                     u.gap(8.0);
                 }
-                if clips.is_empty() {
-                    u.text(&format!("Клипов пока нет. {} — 30 секунд, {} — минута, {} — запись видео.", hk_name(0), hk_name(1), hk_name(2)), ui::DIM);
+                if library.is_empty() {
+                    u.gap(20.);
+                    u.section("Здесь появятся сохранённые клипы");
+                    u.text("Нажми на карточку клипа или используй сочетание клавиш во время игры.",ui::DIM);
+                    u.text("Пока буфер заполняется, сохраняется только накопленное время.",ui::DIM);
                 }
-                for (p, size, t) in clips {
-                    let name = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if u.list_row(&name, &format!("{} · {}", fmt_size(size as f64), ago(t)), ui::FG, false) {
-                        shell_open(&p.display().to_string());
+                for (p,size,t) in library.iter().skip(library_page*4).take(4) {
+                    let name=p.file_stem().unwrap_or_default().to_string_lossy();
+                    let meta=format!("MP4   ·   {}   ·   {}",fmt_size(*size as f64),ago(*t));
+                    match u.clip_row(&name,&meta) {
+                        Some(0)=>shell_open(&p.display().to_string()),
+                        Some(1)=>{desk::util::copy_text(&p.display().to_string()); copied=Some(std::time::Instant::now());}
+                        Some(2)=>if cloud::logged_in(){cloud::upload(p.clone());}else{TAB.store(3,Ordering::Relaxed);},
+                        Some(3)=>if ui::msg(u.hwnd,&format!("Удалить {name}?"),MB_YESNO|MB_ICONQUESTION)==IDYES {
+                            if let Err(e)=std::fs::remove_file(p){ui::msg(u.hwnd,&format!("Не удалось удалить файл. {e}"),MB_OK|MB_ICONWARNING);}
+                            refreshed=None;
+                        },
+                        _=>{}
                     }
-                    u.row(|u| {
-                        if u.button("Открыть", false) {
-                            shell_open(&p.display().to_string());
-                        }
-                        if u.button("В облако + ссылка", false) {
-                            if cloud::logged_in() {
-                                cloud::upload(p.clone());
-                            } else {
-                                TAB.store(3, Ordering::Relaxed);
-                            }
-                        }
-                        if u.button("Удалить", false)
-                            && ui::msg(u.hwnd, &format!("Удалить {name}?"), MB_YESNO | MB_ICONQUESTION) == IDYES
-                        {
-                            if std::fs::remove_file(&p).is_err() && p.exists() {
-                                ui::msg(u.hwnd, "Не получилось удалить: файл открыт в другой программе — скорее всего, в плеере \
-(«Медиаплеер», «Фотографии»; в Проводнике это видно как Runtime Broker). Закрой плеер и попробуй снова.",
-                                        MB_OK | MB_ICONWARNING);
-                            }
-                        }
-                    });
-                    u.gap(6.0);
-                }
-                u.gap(4.0);
-                if u.button("Открыть папку с клипами", false) {
-                    shell_open(&engine::clips_dir().display().to_string());
                 }
             }
             // ---------- запись
@@ -518,8 +508,27 @@ fn open_window(tab: usize) {
             }
             // ---------- настройки
             2 => {
+                if let Some(i)=u.choice(&["Клипы и клавиши","Хранение и запуск"],Some(settings_page)){settings_page=i;}
+                u.gap(12.);
+                if settings_page==0 {
+                u.section("Длительность клипов");
+                for (i, label) in ["Короткий", "Длинный"].iter().enumerate() {
+                    u.text(&format!("{label} · {}", hk_name(i)), ui::DIM);
+                    let options = engine::LENGTHS[i].map(|v| format!("{v} с"));
+                    let selected = engine::LENGTHS[i].iter().position(|&s| s == [short, long][i]);
+                    if let Some(n) = u.choice(&options.each_ref().map(String::as_str), selected) {
+                        cfg_set(engine::LENGTH_KEYS[i], json!(engine::LENGTHS[i][n]));
+                        wake(EV_REDRAW);
+                    }
+                    u.gap(5.);
+                }
+                u.text("Длинный клип определяет размер буфера. Больше времени — больше места на диске.", ui::DIM);
+                u.gap(10.);
                 u.section("Горячие клавиши");
                 for (i, (_, key, def, what)) in HOTKEYS.iter().enumerate() {
+                    let action = match i {
+                        0 => format!("сохранить {short} с"), 1 => format!("сохранить {long} с"), _ => what.to_string(),
+                    };
                     if capturing == Some(i) {
                         u.list_row("Нажми сочетание…", "Esc — отмена", ui::GOOD, true);
                         match capture_hotkey() {
@@ -535,7 +544,7 @@ fn open_window(tab: usize) {
                             Some(None) => capturing = None,
                             None => {}
                         }
-                    } else if u.list_row(&cfg_hk(key, *def).name(), what, ui::FG, false) {
+                    } else if u.list_row(&cfg_hk(key, *def).name(), &action, ui::FG, false) {
                         capturing = Some(i);
                     }
                 }
@@ -548,6 +557,7 @@ fn open_window(tab: usize) {
                     wake(EV_HOTKEYS);
                 }
                 u.gap(10.0);
+                } else {
                 u.section("Папка для клипов");
                 u.text(&engine::clips_dir().display().to_string(), ui::DIM);
                 u.gap(4.0);
@@ -603,6 +613,7 @@ fn open_window(tab: usize) {
                             }
                         }
                     }
+                }
                 }
             }
             // ---------- облако

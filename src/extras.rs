@@ -19,10 +19,19 @@ pub struct Extra {
 pub const ZAPRET: Extra = Extra { key: "zapret", name: "ZapretDesk", title: "Zapret Desk" };
 pub const REPLAY: Extra = Extra { key: "replay", name: "ReplayDesk", title: "Replay Desk" };
 pub const TRANSLATE: Extra = Extra { key: "translate", name: "TranslateDesk", title: "Translate Desk" };
-pub const BOOST: Extra = Extra { key: "boost", name: "BoostDesk", title: "Boost Desk" };
 pub const SOUND: Extra = Extra { key: "sound", name: "SoundDesk", title: "Sound Desk" };
 
 impl Extra {
+    /// Сборки вместе с NetMeter. Более новая опубликованная версия имеет приоритет.
+    fn bundled(&self) -> Option<((u32,u32,u32), &'static [u8])> {
+        let (version, data): (&str, &[u8]) = match self.key {
+            "translate" => (include_str!("../extras/TranslateDesk.version"), include_bytes!("../extras/TranslateDesk.exe")),
+            "replay" => (include_str!("../extras/ReplayDesk.version"), include_bytes!("../extras/ReplayDesk.exe")),
+            _ => return None,
+        };
+        Some((parse_ver(version)?, data))
+    }
+
     pub fn exe(&self) -> String {
         format!("{}.exe", self.name)
     }
@@ -162,10 +171,11 @@ pub fn install(e: &'static Extra, replace: Option<PathBuf>) {
     std::thread::spawn(move || {
         let key = e.key;
         let mut last = String::new();
-        let mut data = None;
         // какую версию ждём (если уже знаем) — чтобы не поставить старый файл из кэша
         let want = LATEST.lock().unwrap().as_ref().and_then(|m| m.get(key)).and_then(|l| l.ver);
-        for u in urls(&e.exe()) {
+        let mut data = e.bundled().filter(|(v,_)| Some(*v) >= want).map(|(_,data)| data.to_vec());
+        let remote = if data.is_none() { urls(&e.exe()) } else { Vec::new() };
+        for u in remote {
             match crate::update::http_get(&u, |p| set_dl(key, |d| d.progress = p)) {
                 Ok(b) if b.len() > 50_000 && b.starts_with(b"MZ") => {
                     let tmp = std::env::temp_dir().join(format!("{}-{}.exe", e.name, bust()));
@@ -354,7 +364,7 @@ pub fn latest(e: &'static Extra, every: u64) -> Option<(u32, u32, u32)> {
             }
         });
     }
-    l.ver
+    l.ver.max(e.bundled().map(|(version,_)| version))
 }
 
 // ------------------------------------------------------------------ страница в NetMeter
@@ -382,6 +392,10 @@ pub fn page(u: &mut ui::Ui, e: &'static Extra, about: &[&str], saved: &str) -> O
         if !d.error.is_empty() {
             u.text(&format!("{} {}", crate::i18n::tr("Не удалось скачать:"), d.error), ui::BAD);
             u.gap(6.0);
+        }
+        if let Some((v,_)) = e.bundled() {
+            u.text(&format!("Версия {} входит в NetMeter",ver_str(v)),ui::GOOD);
+            u.gap(5.);
         }
         if u.button("Установить в один клик", true) {
             install(e, None);
@@ -415,7 +429,6 @@ pub fn page(u: &mut ui::Ui, e: &'static Extra, about: &[&str], saved: &str) -> O
             }
         }
     }
-    let have = if d.done.is_some() && d.update { have.max(latest(e, 60)) } else { have };
     let lat = latest(e, 60);
     u.section(e.title);
     let run = e.running();
@@ -479,6 +492,14 @@ const MOD_CTRL: u64 = 2;
 const MOD_SHIFT: u64 = 4;
 const MOD_WIN: u64 = 8;
 
+pub fn desk_settings(e:&Extra) -> serde_json::Value {
+    std::env::var("LOCALAPPDATA").ok()
+        .map(|l| PathBuf::from(l).join(e.name).join("data").join("settings.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 fn vk_name(vk: u64) -> String {
     match vk {
         0x70..=0x87 => format!("F{}", vk - 0x6f),
@@ -521,11 +542,7 @@ fn hk_name(mods: u64, vk: u64) -> String {
 /// откроет программу сразу на её горячих клавишах (там нажимаешь строку и новое сочетание).
 /// `list`: (ключ в настройках программы, клавиша по умолчанию с Ctrl+Alt, что делает).
 pub fn hotkeys(u: &mut ui::Ui, e: &Extra, path: &std::path::Path, list: &[(&str, u64, &str)]) {
-    let cfg = std::env::var("LOCALAPPDATA").ok()
-        .map(|l| PathBuf::from(l).join(e.name).join("data").join("settings.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .unwrap_or_default();
+    let cfg = desk_settings(e);
     u.section("Горячие клавиши");
     let mut open = false;
     for (key, def, what) in list {

@@ -22,10 +22,26 @@ const SKIP_NIC: &[&str] = &[
 /// Байты (принято, отправлено) по каждому «настоящему» адаптеру, ключ — LUID.
 pub fn read_counters() -> HashMap<u64, (u64, u64)> {
     let mut out = HashMap::new();
+    physical_interfaces(|r| unsafe {
+        out.insert(r.InterfaceLuid.Value, (r.InOctets, r.OutOctets));
+    });
+    out
+}
+
+pub fn physical_guids() -> Vec<windows::core::GUID> {
+    let mut ids = Vec::new();
+    physical_interfaces(|r| {
+        let g = r.InterfaceGuid;
+        ids.push(windows::core::GUID::from_values(g.data1, g.data2, g.data3, g.data4));
+    });
+    ids
+}
+
+fn physical_interfaces(mut visit: impl FnMut(&MIB_IF_ROW2)) {
     unsafe {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         if GetIfTable2(&mut table) != NO_ERROR || table.is_null() {
-            return out;
+            return;
         }
         let n = (*table).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
@@ -40,11 +56,10 @@ pub fn read_counters() -> HashMap<u64, (u64, u64)> {
             if SKIP_NIC.iter().any(|s| name.contains(s)) {
                 continue;
             }
-            out.insert(r.InterfaceLuid.Value, (r.InOctets, r.OutOctets));
+            visit(r);
         }
         FreeMibTable(table as *const _);
     }
-    out
 }
 
 /// Сведения об активном адаптере для окна статистики (имя, скорость канала).
@@ -116,7 +131,7 @@ impl Pinger {
         // ICMP_ECHO_REPLY: Address(u32), Status(u32), RoundTripTime(u32), ...
         let status = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
         let rtt = u32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]);
-        if status == 0 { Some(rtt as f64) } else { None }
+        if status == 0 && buf[..4] == ip.octets() { Some(rtt as f64) } else { None }
     }
 
     /// Время TCP-подключения к порту.
@@ -136,10 +151,15 @@ impl Pinger {
         pkt.extend_from_slice(&0x4E65744D65746572i64.to_be_bytes());
         let s = UdpSocket::bind("0.0.0.0:0").ok()?;
         s.set_read_timeout(Some(Duration::from_millis(timeout_ms))).ok()?;
+        s.connect((ip, port)).ok()?;
         let t = Instant::now();
-        s.send_to(&pkt, (ip, port)).ok()?;
+        s.send(&pkt).ok()?;
         let mut b = [0u8; 2048];
-        s.recv_from(&mut b).ok()?;
+        let n = s.recv(&mut b).ok()?;
+        // RakNet Unconnected Pong: время исходного запроса, GUID сервера, сигнатура.
+        if n < 33 || b[0] != 0x1c || b[1..9] != pkt[1..9] || b[17..33] != pkt[9..25] {
+            return None;
+        }
         Some(t.elapsed().as_secs_f64() * 1000.0)
     }
 }
@@ -532,4 +552,39 @@ fn history_add(t: &SpeedTest) {
 
 pub fn history_clear() {
     let _ = std::fs::remove_file(history_path());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn windows_loopback_echo() {
+        let ping = Pinger::new().icmp(Ipv4Addr::LOCALHOST, 1000);
+        assert!(ping.is_some());
+    }
+
+    #[test]
+    fn raknet_accepts_only_matching_pong() {
+        let p = Pinger::new();
+        for valid in [true, false] {
+            let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = server.local_addr().unwrap().port();
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let h = std::thread::spawn(move || {
+                let mut req = [0u8; 64];
+                let (_, addr) = server.recv_from(&mut req).unwrap();
+                let mut res = [0u8; 33];
+                res[0] = 0x1c;
+                res[1..9].copy_from_slice(&req[1..9]);
+                res[17..].copy_from_slice(&req[9..25]);
+                if !valid { res[2] ^= 1; }
+                server.send_to(&res, addr).unwrap();
+            });
+            let result = p.udp(Ipv4Addr::LOCALHOST, port, 1000);
+            h.join().unwrap();
+            assert_eq!(result.is_some(), valid);
+        }
+    }
 }

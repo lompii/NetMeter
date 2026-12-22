@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod ui;
+mod startup;
 mod util;
 #[allow(dead_code)]
 mod theme;
@@ -206,9 +207,8 @@ fn do_install(d: PathBuf, o: Opts, j: JobS) {
         }
 
         step(&j, 0.7, "Настраиваю автозапуск…");
-        reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, APP);
-        if o.auto {
-            reg_set_string(HKEY_CURRENT_USER, RUN_KEY, APP, &format!("\"{exe_s}\" --autostart"));
+        if !configure_startup(&exe_s, o.auto) {
+            return Err("Windows не разрешила изменить автозапуск NetMeter. Запусти установщик от администратора.".into());
         }
 
         step(&j, 0.85, "Регистрирую в «Приложениях» Windows…");
@@ -235,7 +235,10 @@ fn do_uninstall(d: PathBuf, keep: bool, j: JobS) {
     step(&j, 0.15, "Закрываю NetMeter…");
     kill_running(&d);
     step(&j, 0.35, "Убираю автозапуск…");
-    reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, APP);
+    if !configure_startup(&d.join("NetMeter.exe").display().to_string(), false) {
+        j.lock().unwrap().result = Some(Err("Запусти удаление от администратора, чтобы отключить автозапуск.".into()));
+        return;
+    }
     step(&j, 0.55, "Удаляю ярлыки…");
     for dir in [desktop_dir(), start_menu_dir()].into_iter().flatten() {
         let _ = std::fs::remove_file(dir.join("NetMeter.lnk"));
@@ -332,7 +335,7 @@ fn main() {
     if update {
         o.desk = desktop_dir().map_or(false, |d| d.join("NetMeter.lnk").exists());
         o.start = start_menu_dir().map_or(false, |d| d.join("NetMeter.lnk").exists());
-        o.auto = reg_get_string(HKEY_CURRENT_USER, RUN_KEY, APP).is_some();
+        o.auto = reg_get_string(HKEY_CURRENT_USER, RUN_KEY, APP).is_some() || startup::enabled(&norm_dir(&dir).join("NetMeter.exe").display().to_string());
         let (d, oo, j) = (PathBuf::from(&dir), o.clone(), job.clone());
         std::thread::spawn(move || do_install(d, oo, j));
     }
@@ -411,6 +414,9 @@ fn main() {
                 u.check("Ярлык на рабочем столе", &mut o.desk);
                 u.check("Ярлык в меню «Пуск»", &mut o.start);
                 u.check("Запускать вместе с Windows", &mut o.auto);
+                if o.auto && startup::enabled(&norm_dir(&dir).join("NetMeter.exe").display().to_string()) {
+                    u.text("Автозапуск с правами администратора настроен в Планировщике Windows.", ui::GOOD);
+                }
                 u.check("Запустить NetMeter после установки", &mut o.run);
                 u.gap(8.0);
                 u.text(&format!("Будет установлено в: {dir}"), ui::DIM);

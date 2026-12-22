@@ -1,4 +1,4 @@
-//! Общая основа Desk-программ (Replay Desk, Translate Desk, Boost Desk, Sound Desk): интерфейс в стиле NetMeter и помощники.
+//! Общая основа Desk-программ (Replay Desk, Translate Desk, Sound Desk): интерфейс в стиле NetMeter и помощники.
 #![allow(clippy::missing_safety_doc)]
 pub mod common;
 pub mod i18n;

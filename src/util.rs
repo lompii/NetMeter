@@ -146,14 +146,23 @@ pub fn exe_path() -> String {
 }
 
 pub fn autostart_get() -> bool {
-    reg_get_string(HKEY_CURRENT_USER, RUN_KEY, APP).is_some()
+    reg_get_string(HKEY_CURRENT_USER, RUN_KEY, APP).is_some() || crate::startup::enabled(&exe_path())
 }
 
-/// Автозапуск только через реестр, без планировщика и без прав администратора.
+pub fn configure_startup(exe: &str, on: bool) -> bool {
+    let task = crate::startup::set_existing(exe, on);
+    if task == Some(false) { return false; }
+    if on && task.is_none() {
+        reg_set_string(HKEY_CURRENT_USER, RUN_KEY, APP, &format!("\"{exe}\" --autostart"));
+    } else {
+        reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, APP);
+    }
+    true
+}
+
 pub fn autostart_set(on: bool) {
-    reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, APP);
-    if on {
-        reg_set_string(HKEY_CURRENT_USER, RUN_KEY, APP, &format!("\"{}\" --autostart", exe_path()));
+    if !configure_startup(&exe_path(), on) {
+        log("Windows не разрешила изменить задание автозапуска NetMeter.");
     }
 }
 

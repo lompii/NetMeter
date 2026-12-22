@@ -20,6 +20,12 @@ pub const STAT_REGIONS: &[&str] = &["sto", "sto2", "hel", "waw", "ams", "fra", "
 /// Регионы без своих релеев Valve (серверы у Hetzner) — пингуем сам дата-центр.
 pub const RELAYLESS: &[(&str, &str)] = &[("hel", "hel1-speed.hetzner.com"), ("fsn", "fsn1-speed.hetzner.com")];
 
+/// Префикс отмечает поправку пользователя или участок маршрута по данным Steam.
+pub fn reading(ms: f64, offset: f64) -> String {
+    let prefix = if offset != 0.0 { "≈" } else { "" };
+    if ms < 1.0 { format!("{prefix}<1") } else { format!("{prefix}{ms:.0}") }
+}
+
 pub fn region_name(code: &str) -> Option<&'static str> {
     CS2_REGIONS.iter().find(|(c, _)| *c == code).map(|(_, n)| *n)
 }
@@ -35,13 +41,8 @@ pub struct PingState {
     pub target: String,
     pub pops: Value,
     pub ms: Option<f64>,
-    pub hist: VecDeque<Option<f64>>,
-    /// для графика в окне статистики: 150 замеров × 2 с = 5 минут
+    /// До 300 последних замеров. None означает отсутствие ответа.
     pub graph: VecDeque<Option<f64>>,
-    /// (отправлено, потеряно) пакетов за каждый замер — для честного % потерь
-    pub probes: VecDeque<(u32, u32)>,
-    /// плавное среднее (как сглаживает табло CS2)
-    pub ema: Option<f64>,
     pub loss: f64,
     pub fails: u32,
     pub status: Status,
@@ -55,12 +56,26 @@ impl PingState {
     pub fn is_region(&self, code: &str) -> bool {
         region_name(code).is_some() || self.pops.get(code).is_some()
     }
+    fn record(&mut self, response: Option<(f64, String)>) {
+        self.ms = response.as_ref().map(|r| r.0);
+        self.graph.push_back(self.ms);
+        if self.graph.len() > 300 { self.graph.pop_front(); }
+        let lost = self.graph.iter().rev().take(30).filter(|r| r.is_none()).count();
+        self.loss = 100.0 * lost as f64 / self.graph.len().min(30) as f64;
+        if let Some((_, method)) = response {
+            self.method = method;
+            self.fails = 0;
+            self.status = Status::Ok;
+        } else {
+            self.method = "нет ответа".into();
+            self.fails += 1;
+            self.status = if self.fails >= 3 { Status::Lost } else { Status::Wait };
+        }
+    }
+
     pub fn reset(&mut self) {
         self.ms = None;
-        self.hist.clear();
         self.graph.clear();
-        self.probes.clear();
-        self.ema = None;
         self.loss = 0.0;
         self.fails = 0;
         self.status = Status::Wait;
@@ -118,21 +133,37 @@ fn targets(pops: &Value, t: &str) -> Vec<Ipv4Addr> {
     resolve(&split_addr(t).0).into_iter().collect()
 }
 
-pub fn start(target: String) -> Shared {
-    let st = Arc::new(Mutex::new(PingState {
-        target, pops: load_sdr(false), ms: None, hist: VecDeque::new(), graph: VecDeque::new(), probes: VecDeque::new(), ema: None, loss: 0.0, fails: 0,
-        status: Status::Wait, method: String::new(), regions: HashMap::new(),
-    }));
+#[derive(Copy, Clone)]
+enum Probe { Icmp, Udp(u16), Tcp(u16) }
 
-    // --- основной пинг: раз в секунду по 3 пакета, берём самый быстрый ---
+impl Probe {
+    fn measure(self, p: &Pinger, ip: Ipv4Addr) -> Option<(f64, String)> {
+        match self {
+            Self::Icmp => p.icmp(ip, 1000).map(|ms| (ms, "ICMP".into())),
+            Self::Udp(port) => p.udp(ip, port, 1000).map(|ms| (ms, format!("UDP {port}"))),
+            Self::Tcp(port) => p.tcp(ip, port, 1000).map(|ms| (ms, format!("TCP {port}"))),
+        }
+    }
+}
+
+fn initial_state(target: String, pops: Value) -> PingState {
+    PingState {
+        target, pops, ms: None, graph: VecDeque::new(), loss: 0.0, fails: 0,
+        status: Status::Wait, method: String::new(), regions: HashMap::new(),
+    }
+}
+
+pub fn start(target: String) -> Shared {
+    let st = Arc::new(Mutex::new(initial_state(target, load_sdr(false))));
+
+    // Последовательные замеры на одном узле одним методом, без отбора минимума.
     let s1 = st.clone();
     std::thread::spawn(move || {
         let pinger = Pinger::new();
         let mut refreshed = false;
-        // релеи, которые отвечают на пинг: потери считаем только по ним (часть релеев Valve
-        // на ICMP не отвечает вовсе — это не потери). Значение — сколько раз подряд молчал.
-        let mut alive: std::collections::HashMap<Ipv4Addr, u32> = std::collections::HashMap::new();
-        let mut alive_for = String::new();
+        let mut current = String::new();
+        let mut index = 0;
+        let mut active: Option<(Ipv4Addr, Probe)> = None;
         loop {
             let round = std::time::Instant::now();
             let (t, pops) = {
@@ -146,126 +177,47 @@ pub fn start(target: String) -> Shared {
                 continue;
             }
             let ips = targets(&pops, &t);
-            if alive_for != t {
-                alive.clear();
-                alive_for = t.clone();
+            if current != t {
+                current = t.clone();
+                active = None;
+                index = 0;
             }
-            let port = split_addr(&t).1;
-            let mut best: Option<f64> = None;
-            let mut method = String::from("ICMP");
-            let (mut sent, mut lost) = (0u32, 0u32);
-            for ip in &ips {
-                // 3 пакета подряд: случайная задержка в сети (Wi-Fi, загрузка) попадает в один,
-                // а самый быстрый показывает настоящий пинг
-                let mut ms: Option<f64> = None;
-                for k in 0..3 {
-                    let r = pinger.icmp(*ip, if k == 0 { 1000 } else { 600 });
-                    // в потери идёт только первый пакет серии и только у релея, который отвечает:
-                    // 2-й и 3-й пакеты подряд сервер может отбросить сам (защита от частых пингов)
-                    if k == 0 {
-                        match (r.is_some(), alive.get_mut(ip)) {
-                            (true, _) => {
-                                alive.insert(*ip, 0);
-                                sent += 1;
-                            }
-                            (false, Some(miss)) => {
-                                *miss += 1;
-                                sent += 1;
-                                lost += 1;
-                                if *miss >= 10 {
-                                    alive.remove(ip); // релей перестал отвечать совсем — не считаем
-                                }
-                            }
-                            (false, None) => {}
+            let mut result = None;
+            if !ips.is_empty() {
+                index %= ips.len();
+                let ip = ips[index];
+                if let Some((_, probe)) = active.filter(|(addr, _)| *addr == ip) {
+                    result = probe.measure(&pinger, ip);
+                } else {
+                    active = None;
+                    let port = split_addr(&t).1.filter(|p| *p != 0);
+                    for probe in [Some(Probe::Icmp), port.map(Probe::Udp), port.map(Probe::Tcp)].into_iter().flatten() {
+                        if let Some(reply) = probe.measure(&pinger, ip) {
+                            active = Some((ip, probe));
+                            result = Some(reply);
+                            break;
                         }
                     }
-                    if let Some(v) = r {
-                        ms = Some(ms.map_or(v, |m: f64| m.min(v)));
-                    }
-                    if k == 0 && r.is_none() {
-                        break; // на ICMP не отвечает — дальше пробуем порт игры
-                    }
-                }
-                if ms.is_none() {
-                    if let Some(p) = port {
-                        // игровые серверы часто не отвечают на обычный пинг
-                        for (how, r) in [(format!("UDP {p}"), pinger.udp(*ip, p, 1000)),
-                                         (format!("TCP {p}"), pinger.tcp(*ip, p, 1000)),
-                                         (format!("TCP {}", p + 1), pinger.tcp(*ip, p.wrapping_add(1), 1000))] {
-                            if r.is_some() {
-                                ms = r;
-                                method = how;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(v) = ms {
-                    best = Some(best.map_or(v, |b: f64| b.min(v)));
                 }
             }
             {
                 let mut g = s1.lock().unwrap();
-                if g.target != t {
-                    continue; // цель сменили, пока пинговали
-                }
-                if !ips.is_empty() {
-                    g.hist.push_back(best);
-                    while g.hist.len() > 30 {
-                        g.hist.pop_front();
-                    }
-                    g.graph.push_back(best);
-                    while g.graph.len() > 300 {
-                        g.graph.pop_front();
-                    }
-                    // не ответил никто — замер потерян целиком; иначе — потери по отвечающим релеям
-                    let (sent, lost) = if best.is_some() { (sent, lost) } else { (sent.max(1), sent.max(1)) };
-                    if sent > 0 {
-                        g.probes.push_back((sent, lost.min(sent)));
-                    }
-                    while g.probes.len() > 30 {
-                        g.probes.pop_front();
-                    }
-                    let (s_all, l_all) = g.probes.iter().fold((0u32, 0u32), |a, p| (a.0 + p.0, a.1 + p.1));
-                    g.loss = 100.0 * l_all as f64 / s_all.max(1) as f64;
-                }
-                match best {
-                    Some(_) => {
-                        g.fails = 0;
-                        // 1) медиана последних 9 замеров убирает одиночные скачки,
-                        // 2) плавное среднее (~10 с) — как сглаживает табло в игре,
-                        // 3) цифра меняется, только если пинг сдвинулся больше чем на 1 мс — не дёргается ±1
-                        let mut ok: Vec<f64> = g.hist.iter().rev().take(9).filter_map(|x| *x).collect();
-                        ok.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                        if let Some(med) = ok.get(ok.len() / 2).copied() {
-                            let e = match g.ema {
-                                // большой скачок (сменился сервер, реальные лаги) — догоняем быстрее
-                                Some(e) if (med - e).abs() > 25.0 => e + (med - e) * 0.5,
-                                Some(e) => e + (med - e) * 0.07,
-                                None => med,
-                            };
-                            g.ema = Some(e);
-                            let shown = g.ms.unwrap_or(e);
-                            if g.ms.is_none() || (e - shown).abs() >= 1.5 {
-                                g.ms = Some(e.round());
-                            }
-                        }
-                        g.method = method;
-                    }
-                    None => {
-                        g.fails += 1;
-                        g.method = "нет ответа".into();
-                    }
-                }
-                g.status = if ips.is_empty() {
-                    Status::Wait
-                } else if g.fails >= 5 {
-                    Status::Lost
-                } else if g.ms.is_some() {
-                    Status::Ok
+                if g.target != t { continue; }
+                if ips.is_empty() {
+                    g.ms = None;
+                    g.method.clear();
+                    g.status = Status::Wait;
                 } else {
-                    Status::Wait
-                };
+                    g.record(result);
+                    if g.is_region(&t) {
+                        let ms = g.ms;
+                        g.regions.insert(t.clone(), ms);
+                    }
+                    if g.fails >= 3 || active.is_none() {
+                        active = None;
+                        index += 1;
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(1000).saturating_sub(round.elapsed()).max(Duration::from_millis(200)));
         }
@@ -289,7 +241,10 @@ pub fn start(target: String) -> Shared {
             }).collect();
             for h in handles {
                 if let Ok((code, best)) = h.join() {
-                    s2.lock().unwrap().regions.insert(code, best);
+                    let mut g = s2.lock().unwrap();
+                    if g.target != code {
+                        g.regions.insert(code, best);
+                    }
                 }
             }
         }
@@ -308,4 +263,37 @@ pub fn start(target: String) -> Shared {
         }
     });
     st
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spike_timeout_and_recovery() {
+        let mut s = initial_state("sto".into(), Value::Null);
+        for _ in 0..20 { s.record(Some((15.0, "ICMP".into()))); }
+        s.record(Some((123.0, "ICMP".into())));
+        assert_eq!(s.ms, Some(123.0));
+        s.record(None);
+        assert_eq!(s.ms, None);
+        assert!(s.status == Status::Wait);
+        s.record(None);
+        s.record(None);
+        assert!(s.status == Status::Lost);
+        assert_eq!(s.loss, 12.5);
+        for _ in 0..30 { s.record(Some((25.0, "UDP 1234".into()))); }
+        assert_eq!(s.loss, 0.0);
+        assert_eq!(s.ms, Some(25.0));
+        assert!(s.status == Status::Ok);
+        s.reset();
+        assert!(s.graph.is_empty() && s.ms.is_none());
+    }
+
+    #[test]
+    fn estimates_and_short_replies_are_labelled() {
+        assert_eq!(reading(0.0, 0.0), "<1");
+        assert_eq!(reading(14.6, 0.0), "15");
+        assert_eq!(reading(50.0, 12.0), "≈50");
+    }
 }

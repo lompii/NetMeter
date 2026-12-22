@@ -1,4 +1,4 @@
-//! Точный пинг в CS2: читаем console.log игры (CS2 пишет его, если в параметрах запуска есть -condebug).
+//! Маршрут CS2 и замер Steam при выборе релея: читаем console.log игры (CS2 пишет его, если в параметрах запуска есть -condebug).
 //! При подключении к катке CS2 сам пишет маршрут:
 //!   Selecting waw#290 (155.133.230.102:27052) as primary.  (Ping = 105 = 105+0+0 (front+interior+remote)
 //! — релей, его адрес, пинг до релея по замеру Steam (front) и участок релей → сервер (interior+remote).
@@ -44,9 +44,10 @@ fn parse_primary(l: &str) -> Option<Route> {
     let (ip, port) = addr.rsplit_once(':')?;
     let p = rest.split("Ping = ").nth(1)?;
     let sum = p.split(" = ").nth(1)?.split_whitespace().next()?;
-    let nums: Vec<f64> = sum.split('+').filter_map(|x| x.trim().parse().ok()).collect();
-    let front = *nums.first()?;
-    let back: f64 = nums.iter().skip(1).sum();
+    let nums: Vec<f64> = sum.split('+').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    if nums.len() != 3 || nums.iter().any(|v| !v.is_finite() || *v < 0.0) { return None; }
+    let front = nums[0];
+    let back = nums[1] + nums[2];
     Some(Route { pop, ip: ip.trim().to_string(), port: port.trim().parse().ok()?, front, back })
 }
 
@@ -100,4 +101,12 @@ impl Cs2Log {
         }
         out
     }
+}
+
+#[test]
+fn steam_route_sample_includes_both_segments() {
+    let line = "Selecting waw#290 (192.0.2.1:27052) as primary. (Ping = 83 = 61+20+2 (front+interior+remote)";
+    let route = parse_primary(line).unwrap();
+    assert_eq!((route.front, route.back), (61.0, 22.0));
+    assert!(parse_primary(&line.replace("61+20+2", "61+broken+2")).is_none());
 }

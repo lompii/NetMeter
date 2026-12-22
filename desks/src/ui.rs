@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::util::w;
 
+mod studio;
+
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 pub const FG: u32 = 0xf2f2f2;
@@ -336,7 +338,7 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_CTLCOLOREDIT => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
             SetTextColor(dc, cref(crate::theme::fix(FG)));
             SetBkColor(dc, cref(btn()));
@@ -350,6 +352,10 @@ unsafe extern "system" fn form_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 b.1
             }) as LRESULT
+        }
+        WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE && (wp & 0xffff) == 203 => {
+            invalidate(hwnd);
+            0
         }
         WM_MOUSEMOVE => {
             // наведение: перерисовать (подсветка) и узнать, когда мышь уйдёт из окна

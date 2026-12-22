@@ -653,12 +653,7 @@ impl Default for LanPage {
 
 /// Окно «Кто в моей сети».
 pub fn open_window() {
-    if !crate::style::is_old() {
-        crate::mainwin::open(crate::mainwin::P_LAN);
-        return;
-    }
-    let mut st = LanPage::default();
-    ui::open("Кто в моей сети", 560.0, 500, Box::new(move |u| page(u, &mut st, true)));
+    crate::mainwin::open(crate::mainwin::P_LAN);
 }
 
 /// Содержимое «Кто в моей сети». Возвращает false, если нажали «Закрыть».
